@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime, timezone
 import inspect
 import io
 import itertools
@@ -62,6 +63,8 @@ import json
 import os
 import sys
 import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
@@ -302,6 +305,30 @@ class AcpUI:
 
 
 # ------------------------------------------------------------------------------------------ per-session state
+DEFAULT_MODES = ("code", "plan", "ask", "architect", "default")
+
+
+def _is_full_agent(agent: Any) -> bool:
+    """True for real AgentSession-like agents; False for lightweight test stubs."""
+    return hasattr(agent, "context_usage") or hasattr(agent, "registry")
+
+
+def _iso_utc(ts: Optional[float] = None) -> str:
+    return datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _acp_kv_dict(raw: Any) -> Dict[str, str]:
+    """Normalize ACP env/headers list-of-pairs or dict into a flat dict."""
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items() if v is not None}
+    out: Dict[str, str] = {}
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and item.get("name") is not None:
+                out[str(item["name"])] = str(item.get("value") or "")
+    return out
+
+
 class _Session:
     def __init__(self, server: "AcpServer", session_id: str, agent: Any):
         self.server, self.id, self.agent = server, session_id, agent
@@ -314,11 +341,151 @@ class _Session:
         self.last_stop: Optional[str] = None
         self.error: Optional[str] = None
         self.refused = False
+        self.mode: str = "code"
+        self._msg_seq = 0
+        self._active_msg_id: Optional[str] = None
+        self._active_thought_id: Optional[str] = None
+        self.attached_mcp: List[str] = []
         self.unsubscribe = agent.subscribe(self.on_event)
+
+    def _next_id(self, prefix: str) -> str:
+        self._msg_seq += 1
+        return f"{prefix}-{self.id[:8]}-{self._msg_seq}"
 
     # -- outgoing
     def update(self, update: Dict[str, Any]) -> None:
         self.server.notify("session/update", {"sessionId": self.id, "update": update})
+
+    def emit_available_commands(self) -> None:
+        cmds: List[Dict[str, Any]] = []
+        seen = set()
+        cmd_reg = getattr(self.agent, "commands", None)
+        all_fn = getattr(cmd_reg, "all", None) if cmd_reg is not None else None
+        if callable(all_fn):
+            try:
+                for entry in all_fn() or []:
+                    if isinstance(entry, tuple) and len(entry) >= 2:
+                        name, desc = str(entry[0]).lstrip("/"), str(entry[1] or "")
+                    elif isinstance(entry, dict):
+                        name = str(entry.get("name") or "").lstrip("/")
+                        desc = str(entry.get("description") or "")
+                    else:
+                        continue
+                    if name and name not in seen:
+                        seen.add(name)
+                        cmds.append({"name": name, "description": desc})
+            except Exception:
+                pass
+        for name, desc in (("help", "Show available commands"), ("model", "Switch or inspect model"),
+                           ("compact", "Compact conversation context"), ("clear", "Clear session history")):
+            if name not in seen:
+                seen.add(name)
+                cmds.append({"name": name, "description": desc})
+        self.update({"sessionUpdate": "available_commands_update", "availableCommands": cmds})
+
+    def emit_usage_update(self) -> None:
+        fn = getattr(self.agent, "context_usage", None)
+        used, size = 0, 0
+        if callable(fn):
+            try:
+                info = fn() or {}
+                used = int(info.get("used") or info.get("tokens") or 0)
+                size = int(info.get("size") or info.get("contextWindow") or 0)
+            except Exception:
+                pass
+        cost_total = 0.0
+        sessions = getattr(self.agent, "sessions", None)
+        entries = getattr(sessions, "entries", None) or []
+        for e in entries:
+            if e.get("type") == "message":
+                m = e.get("message") or {}
+                if m.get("role") == "assistant":
+                    c = ((m.get("usage") or {}).get("cost") or {}).get("total")
+                    if isinstance(c, (int, float)):
+                        cost_total += float(c)
+        upd: Dict[str, Any] = {"sessionUpdate": "usage_update", "used": used, "size": size}
+        if cost_total > 0:
+            upd["cost"] = {"amount": round(cost_total, 6), "currency": "USD"}
+        self.update(upd)
+
+    def emit_session_info_update(self) -> None:
+        sessions = getattr(self.agent, "sessions", None)
+        title = None
+        if sessions is not None:
+            sn = getattr(sessions, "session_name", None)
+            if callable(sn):
+                try:
+                    title = sn()
+                except Exception:
+                    title = None
+            if not title:
+                for e in getattr(sessions, "entries", None) or []:
+                    if e.get("type") == "message":
+                        m = e.get("message") or {}
+                        if m.get("role") == "user":
+                            txt = _content_text(m.get("content")).strip().replace("\n", " ")
+                            if txt:
+                                title = txt[:80]
+                                break
+        self.update({
+            "sessionUpdate": "session_info_update",
+            "title": title or f"Session {self.id[:8]}",
+            "updatedAt": _iso_utc(),
+        })
+
+    def attach_mcp_servers(self, servers: Any) -> List[str]:
+        if not isinstance(servers, list) or not servers:
+            return []
+        mcp = getattr(self.agent, "mcp", None)
+        if mcp is None and hasattr(self.agent, "agent_dir") and hasattr(self.agent, "cwd"):
+            try:
+                from .mcp import McpManager
+                mcp = McpManager(
+                    self.agent.agent_dir,
+                    self.agent.cwd,
+                    bool(getattr(self.agent, "trusted", False)),
+                    on_change=getattr(self.agent, "_on_mcp_change", None),
+                )
+                self.agent.mcp = mcp
+            except Exception as exc:
+                _log(f"mcp init failed: {exc}")
+                mcp = None
+        attached: List[str] = []
+        for idx, srv in enumerate(servers):
+            if not isinstance(srv, dict):
+                continue
+            name = str(srv.get("name") or f"acp-mcp-{idx + 1}")
+            cfg: Optional[Dict[str, Any]] = None
+            stype = str(srv.get("type") or "").lower()
+            if stype in ("http", "sse") or ("url" in srv and "command" not in srv):
+                url = str(srv.get("url") or "").strip()
+                if url:
+                    cfg = {"url": url}
+                    hdrs = _acp_kv_dict(srv.get("headers"))
+                    if hdrs:
+                        cfg["headers"] = hdrs
+            elif srv.get("command"):
+                cfg = {"command": str(srv["command"]), "args": [str(a) for a in (srv.get("args") or [])]}
+                env = _acp_kv_dict(srv.get("env"))
+                if env:
+                    cfg["env"] = env
+            if cfg is None:
+                continue
+            attached.append(name)
+            if mcp is not None and hasattr(mcp, "register"):
+                try:
+                    mcp.register(name, cfg)
+                except Exception as exc:
+                    _log(f"mcp register {name}: {exc}")
+        if attached:
+            self.attached_mcp.extend(n for n in attached if n not in self.attached_mcp)
+            on_chg = getattr(self.agent, "_on_mcp_change", None)
+            if callable(on_chg):
+                try:
+                    on_chg()
+                except Exception:
+                    pass
+        return attached
 
     def _abs(self, path: str) -> str:
         return path if os.path.isabs(path) else os.path.join(self.agent.cwd, path)
@@ -353,12 +520,27 @@ class _Session:
 
     def _on_event(self, ev: Dict[str, Any]) -> None:
         t = ev.get("type")
-        if t == "message_update":
+        if t == "message_start":
+            self._active_msg_id = None
+            self._active_thought_id = None
+        elif t == "message_update":
             d = ev.get("assistantMessageEvent") or {}
             if d.get("type") == "text_delta" and d.get("delta"):
-                self.update({"sessionUpdate": "agent_message_chunk", "content": text_block(d["delta"])})
+                if self._active_msg_id is None:
+                    self._active_msg_id = self._next_id("msg")
+                self.update({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": self._active_msg_id,
+                    "content": text_block(d["delta"]),
+                })
             elif d.get("type") == "thinking_delta" and d.get("delta"):
-                self.update({"sessionUpdate": "agent_thought_chunk", "content": text_block(d["delta"])})
+                if self._active_thought_id is None:
+                    self._active_thought_id = self._next_id("thought")
+                self.update({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "messageId": self._active_thought_id,
+                    "content": text_block(d["delta"]),
+                })
             elif d.get("type") == "toolcall_end" and isinstance(d.get("toolCall"), dict):
                 c = d["toolCall"]
                 self._announce(str(c.get("id")), str(c.get("name")), c.get("arguments"), "pending")
@@ -376,6 +558,8 @@ class _Session:
             self._tool_end(ev)
         elif t == "message_end":
             m = ev.get("message") or {}
+            self._active_msg_id = None
+            self._active_thought_id = None
             if m.get("role") == "assistant":
                 self.last_stop = m.get("stopReason")
                 if m.get("stopReason") == "error":
@@ -384,7 +568,11 @@ class _Session:
             self.error = str(ev.get("message") or "error")
         elif t == "notice" and "blocked by a hook" in str(ev.get("message") or ""):
             self.refused = True
-            self.update({"sessionUpdate": "agent_message_chunk", "content": text_block(str(ev["message"]))})
+            self.update({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": self._next_id("msg"),
+                "content": text_block(str(ev["message"])),
+            })
 
     def _tool_end(self, ev: Dict[str, Any]) -> None:
         cid, name = str(ev.get("toolCallId")), str(ev.get("toolName"))
@@ -421,23 +609,27 @@ class _Session:
 
     # -- history
     def replay(self) -> None:
-        for e in self.agent.sessions.get_branch():
+        for idx, e in enumerate(self.agent.sessions.get_branch()):
             if e.get("type") != "message":
                 continue
             m = e.get("message") or {}
             role = m.get("role")
+            eid = str(e.get("id") or idx)
             if role == "user":
                 text = _content_text(m.get("content"))
                 if text:
-                    self.update({"sessionUpdate": "user_message_chunk", "content": text_block(text)})
+                    self.update({"sessionUpdate": "user_message_chunk", "messageId": f"replay-user-{eid}",
+                                 "content": text_block(text)})
             elif role == "assistant":
                 for b in m.get("content") or []:
                     if not isinstance(b, dict):
                         continue
                     if b.get("type") == "thinking" and b.get("thinking"):
-                        self.update({"sessionUpdate": "agent_thought_chunk", "content": text_block(b["thinking"])})
+                        self.update({"sessionUpdate": "agent_thought_chunk", "messageId": f"replay-thought-{eid}",
+                                     "content": text_block(b["thinking"])})
                     elif b.get("type") == "text" and b.get("text"):
-                        self.update({"sessionUpdate": "agent_message_chunk", "content": text_block(b["text"])})
+                        self.update({"sessionUpdate": "agent_message_chunk", "messageId": f"replay-msg-{eid}",
+                                     "content": text_block(b["text"])})
                     elif b.get("type") == "toolCall":
                         self._announce(str(b.get("id")), str(b.get("name")), b.get("arguments"), "pending")
             elif role == "toolResult":
@@ -471,9 +663,19 @@ class AcpServer:
         self.workers: List[threading.Thread] = []
         self.closed = False
         self.methods: Dict[str, Tuple[Callable[[Dict[str, Any]], Any], bool]] = {
-            "initialize": (self.m_initialize, False), "authenticate": (self.m_authenticate, False),
-            "session/new": (self.m_new, True), "session/load": (self.m_load, True),
-            "session/prompt": (self.m_prompt, True), "session/cancel": (self.m_cancel, False)}
+            "initialize": (self.m_initialize, False),
+            "authenticate": (self.m_authenticate, False),
+            "session/new": (self.m_new, True),
+            "session/load": (self.m_load, True),
+            "session/resume": (self.m_resume, True),
+            "session/fork": (self.m_fork, True),
+            "session/list": (self.m_list, True),
+            "session/set_model": (self.m_set_model, True),
+            "session/set_mode": (self.m_set_mode, True),
+            "session/set_config_option": (self.m_set_config_option, True),
+            "session/prompt": (self.m_prompt, True),
+            "session/cancel": (self.m_cancel, False),
+        }
 
     # -- wire
     def send(self, obj: Dict[str, Any]) -> None:
@@ -640,12 +842,102 @@ class AcpServer:
                       "status": "completed" if allowed else "failed"})
         return picked
 
+    # -- session metadata helpers
+    def _models_meta(self, s: _Session) -> Optional[Dict[str, Any]]:
+        reg = getattr(s.agent, "registry", None)
+        cur = getattr(s.agent, "model", None)
+        if reg is None and cur is None:
+            return None
+        available: List[Dict[str, Any]] = []
+        if reg is not None and hasattr(reg, "all"):
+            try:
+                for m in reg.all() or []:
+                    if isinstance(m, dict) and m.get("provider") and m.get("id"):
+                        available.append({
+                            "modelId": f"{m['provider']}/{m['id']}",
+                            "name": str(m.get("name") or m["id"]),
+                        })
+            except Exception:
+                pass
+        cur_id = f"{cur['provider']}/{cur['id']}" if isinstance(cur, dict) and cur.get("provider") else ""
+        if cur_id and not any(x["modelId"] == cur_id for x in available):
+            available.insert(0, {"modelId": cur_id, "name": str(cur.get("name") or cur["id"])})
+        return {"currentModelId": cur_id, "availableModels": available}
+
+    def _modes_meta(self, s: _Session) -> Dict[str, Any]:
+        return {
+            "currentModeId": s.mode,
+            "availableModes": [{"id": m, "name": m.capitalize()} for m in DEFAULT_MODES],
+        }
+
+    def _config_options(self, s: _Session) -> List[Dict[str, Any]]:
+        opts: List[Dict[str, Any]] = [
+            {
+                "id": "mode",
+                "name": "Mode",
+                "type": "select",
+                "currentValue": s.mode,
+                "options": [{"value": m, "name": m.capitalize()} for m in DEFAULT_MODES],
+            },
+            {
+                "id": "thinking",
+                "name": "Thinking Level",
+                "type": "select",
+                "currentValue": str(getattr(s.agent, "thinking_level", "off") or "off"),
+                "options": [{"value": lv, "name": lv.capitalize()}
+                            for lv in ("off", "minimal", "low", "medium", "high", "xhigh")],
+            },
+        ]
+        m_meta = self._models_meta(s)
+        if m_meta is not None:
+            opts.append({
+                "id": "model",
+                "name": "Model",
+                "type": "select",
+                "currentValue": m_meta["currentModelId"],
+                "options": [{"value": m["modelId"], "name": m["name"]} for m in m_meta["availableModels"]],
+            })
+        return opts
+
+    def _session_meta(self, s: _Session) -> Dict[str, Any]:
+        meta: Dict[str, Any] = {
+            "modes": self._modes_meta(s),
+            "configOptions": self._config_options(s),
+        }
+        m_meta = self._models_meta(s)
+        if m_meta is not None:
+            meta["models"] = m_meta
+        return meta
+
+    def _open_or_get(self, p: Dict[str, Any]) -> _Session:
+        sid = p.get("sessionId")
+        if not isinstance(sid, str) or not sid:
+            raise RpcError(INVALID_PARAMS, "sessionId is required")
+        s = self.sessions.get(sid)
+        if s is None:
+            cwd = self._cwd(p)
+            try:
+                agent = self.make_session(cwd, sid)
+            except (SystemExit, FileNotFoundError, ValueError) as e:
+                raise RpcError(NOT_FOUND, f"Session not found: {sid} ({e})")
+            if str(agent.sessions.session_id) != sid:  # a prefix matched some other session
+                try:
+                    agent.shutdown("quit")
+                except Exception:
+                    pass
+                raise RpcError(NOT_FOUND, f"Session not found: {sid}")
+            s = self._adopt(agent)
+        elif s.running:
+            raise RpcError(INVALID_REQUEST, "session is busy")
+        return s
+
     # -- methods
     def m_initialize(self, p: Dict[str, Any]) -> Dict[str, Any]:
         return {"protocolVersion": PROTOCOL_VERSION,
                 "agentCapabilities": {"loadSession": True,
+                                      "sessionCapabilities": {"list": {}, "resume": {}, "fork": {}},
                                       "promptCapabilities": {"image": False, "audio": False, "embeddedContext": True},
-                                      "mcpCapabilities": {"http": False, "sse": False}},
+                                      "mcpCapabilities": {"http": True, "sse": True}},
                 "agentInfo": {"name": "omni", "title": "Omni", "version": _version()},
                 "authMethods": []}
 
@@ -677,32 +969,203 @@ class AcpServer:
 
     def m_new(self, p: Dict[str, Any]) -> Dict[str, Any]:
         s = self._adopt(self.make_session(self._cwd(p)))
+        s.attach_mcp_servers(p.get("mcpServers"))
         for d in getattr(s.agent, "diagnostics", None) or []:
             _log(f"warning: {d}")
+        if _is_full_agent(s.agent):
+            s.emit_available_commands()
+            return {"sessionId": s.id, **self._session_meta(s)}
         return {"sessionId": s.id}
 
     def m_load(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        s = self._open_or_get(p)
+        s.attach_mcp_servers(p.get("mcpServers"))
+        s.replay()
+        return {}
+
+    def m_resume(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        s = self._open_or_get(p)
+        s.attach_mcp_servers(p.get("mcpServers"))
+        if p.get("replay"):
+            s.replay()
+        if _is_full_agent(s.agent):
+            s.emit_available_commands()
+            return {"sessionId": s.id, **self._session_meta(s)}
+        return {"sessionId": s.id}
+
+    def m_fork(self, p: Dict[str, Any]) -> Dict[str, Any]:
         sid = p.get("sessionId")
         if not isinstance(sid, str) or not sid:
             raise RpcError(INVALID_PARAMS, "sessionId is required")
-        s = self.sessions.get(sid)
-        if s is None:
-            cwd = self._cwd(p)
-            try:
-                agent = self.make_session(cwd, sid)
-            except (SystemExit, FileNotFoundError, ValueError) as e:
-                raise RpcError(NOT_FOUND, f"Session not found: {sid} ({e})")
-            if str(agent.sessions.session_id) != sid:  # a prefix matched some other session
-                try:
-                    agent.shutdown("quit")
-                except Exception:
-                    pass
-                raise RpcError(NOT_FOUND, f"Session not found: {sid}")
-            s = self._adopt(agent)
-        elif s.running:
+        src = self.sessions.get(sid)
+        if src is None:
+            src = self._open_or_get(p)
+        elif src.running:
             raise RpcError(INVALID_REQUEST, "session is busy")
-        s.replay()
-        return {}
+
+        cwd = p.get("cwd") or getattr(src.agent, "cwd", None)
+        if not isinstance(cwd, str) or not os.path.isdir(cwd):
+            raise RpcError(INVALID_PARAMS, f"cwd is not a directory: {cwd}")
+
+        entry_id = p.get("entryId")
+        branch = src.agent.sessions.get_branch(entry_id) if entry_id else src.agent.sessions.get_branch()
+        copied_entries = [dict(e) for e in branch]
+
+        forked_agent = self.make_session(cwd)
+        if hasattr(forked_agent.sessions, "_append") and hasattr(forked_agent.sessions, "new_session"):
+            parent_file = str(getattr(src.agent.sessions, "file", "") or "") or None
+            forked_agent.sessions.new_session(parent_session=parent_file)
+            for e in copied_entries:
+                # Re-append preserving content into the brand new independent JSONL
+                row = dict(e)
+                row.pop("id", None)
+                row.pop("parentId", None)
+                forked_agent.sessions._append(row)
+            rebuild = getattr(forked_agent.sessions, "build_context", None)
+            if callable(rebuild) and hasattr(forked_agent, "messages"):
+                ctx = rebuild()
+                if isinstance(ctx, dict) and isinstance(ctx.get("messages"), list):
+                    forked_agent.messages = ctx["messages"]
+        forked_s = self._adopt(forked_agent)
+        forked_s.mode = src.mode
+        if getattr(src.agent, "model", None) is not None and hasattr(forked_agent, "set_model"):
+            try:
+                forked_agent.set_model(src.agent.model)
+            except Exception:
+                pass
+        forked_s.attach_mcp_servers(p.get("mcpServers"))
+        if _is_full_agent(forked_s.agent):
+            forked_s.emit_available_commands()
+            return {"sessionId": forked_s.id, "parentSessionId": src.id, **self._session_meta(forked_s)}
+        return {"sessionId": forked_s.id, "parentSessionId": src.id}
+
+    def m_list(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        from .session import SessionManager
+        filter_cwd = p.get("cwd")
+        if filter_cwd is not None and (not isinstance(filter_cwd, str) or not filter_cwd):
+            raise RpcError(INVALID_PARAMS, "cwd must be a non-empty string when supplied")
+        limit = int(p.get("limit") or 50)
+        limit = max(1, min(limit, 200))
+        cursor_raw = p.get("cursor")
+        offset = 0
+        if cursor_raw is not None:
+            try:
+                offset = max(0, int(cursor_raw))
+            except (TypeError, ValueError):
+                raise RpcError(INVALID_PARAMS, f"Invalid cursor: {cursor_raw}")
+
+        by_id: Dict[str, Dict[str, Any]] = {}
+        agent_dirs: List[Path] = []
+        for sess in list(self.sessions.values()):
+            ad = getattr(sess.agent, "agent_dir", None)
+            if ad:
+                agent_dirs.append(Path(ad))
+            scwd = getattr(sess.agent, "cwd", "") or ""
+            if filter_cwd and os.path.abspath(scwd) != os.path.abspath(filter_cwd):
+                continue
+            title = ""
+            sn = getattr(getattr(sess.agent, "sessions", None), "session_name", None)
+            if callable(sn):
+                try:
+                    title = sn() or ""
+                except Exception:
+                    title = ""
+            by_id[sess.id] = {
+                "sessionId": sess.id,
+                "cwd": scwd,
+                "title": title,
+                "updatedAt": _iso_utc(),
+                "_mtime": time.time(),
+            }
+
+        if p.get("agentDir"):
+            agent_dirs.append(Path(str(p["agentDir"])))
+        env_ad = os.environ.get("PI_CODING_AGENT_DIR")
+        if env_ad:
+            agent_dirs.append(Path(env_ad))
+        if not agent_dirs:
+            agent_dirs.append(Path.home() / ".pi" / "agent")
+
+        seen_dirs = set()
+        for ad in agent_dirs:
+            key = str(ad.resolve()) if ad.exists() else str(ad)
+            if key in seen_dirs:
+                continue
+            seen_dirs.add(key)
+            for info in SessionManager.list_all_sessions(ad):
+                sid = str(info.get("id") or "")
+                scwd = str(info.get("cwd") or "")
+                if not sid:
+                    continue
+                if filter_cwd and os.path.abspath(scwd) != os.path.abspath(filter_cwd):
+                    continue
+                if sid not in by_id:
+                    mtime = float(info.get("mtime") or time.time())
+                    by_id[sid] = {
+                        "sessionId": sid,
+                        "cwd": scwd,
+                        "title": str(info.get("name") or info.get("firstMessage") or ""),
+                        "updatedAt": _iso_utc(mtime),
+                        "_mtime": mtime,
+                    }
+
+        ordered = sorted(by_id.values(), key=lambda x: float(x.get("_mtime") or 0.0), reverse=True)
+        page_raw = ordered[offset:offset + limit]
+        sessions_out = [{k: v for k, v in item.items() if k != "_mtime"} for item in page_raw]
+        res: Dict[str, Any] = {"sessions": sessions_out}
+        if offset + limit < len(ordered):
+            res["nextCursor"] = str(offset + limit)
+        return res
+
+    def m_set_model(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        s = self._session(p)
+        model_id = p.get("modelId")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise RpcError(INVALID_PARAMS, "modelId is required")
+        reg = getattr(s.agent, "registry", None)
+        if reg is not None and hasattr(reg, "resolve"):
+            m = reg.resolve(model_id.strip())
+            if m is None:
+                raise RpcError(INVALID_PARAMS, f"Unknown model: {model_id}")
+        else:
+            m = model_id.strip()
+        setter = getattr(s.agent, "set_model", None)
+        if not callable(setter):
+            raise RpcError(METHOD_NOT_FOUND, "Session does not support changing model")
+        setter(m)
+        if _is_full_agent(s.agent):
+            s.emit_session_info_update()
+        cur = getattr(s.agent, "model", None)
+        cur_id = f"{cur['provider']}/{cur['id']}" if isinstance(cur, dict) and cur.get("provider") else str(model_id)
+        return {"modelId": cur_id, **({"configOptions": self._config_options(s)} if _is_full_agent(s.agent) else {})}
+
+    def m_set_mode(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        s = self._session(p)
+        mode_id = p.get("modeId")
+        if not isinstance(mode_id, str) or mode_id not in DEFAULT_MODES:
+            raise RpcError(INVALID_PARAMS, f"Unknown modeId '{mode_id}'. Allowed: {', '.join(DEFAULT_MODES)}")
+        s.mode = mode_id
+        s.update({"sessionUpdate": "current_mode_update", "currentModeId": mode_id})
+        return {"modeId": mode_id, **({"configOptions": self._config_options(s)} if _is_full_agent(s.agent) else {})}
+
+    def m_set_config_option(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        s = self._session(p)
+        cid = str(p.get("configId") or "")
+        val = p.get("value")
+        if not cid:
+            raise RpcError(INVALID_PARAMS, "configId is required")
+        if cid == "mode":
+            return self.m_set_mode({"sessionId": s.id, "modeId": val})
+        if cid == "model":
+            return self.m_set_model({"sessionId": s.id, "modelId": val})
+        if cid in ("thinking", "thinking_level", "reasoning_effort"):
+            setter = getattr(s.agent, "set_thinking_level", None)
+            if callable(setter):
+                setter(str(val or "off"))
+            else:
+                setattr(s.agent, "thinking_level", str(val or "off"))
+            return {"configOptions": self._config_options(s)}
+        raise RpcError(INVALID_PARAMS, f"Unknown configId: {cid}")
 
     def _session(self, p: Dict[str, Any]) -> _Session:
         s = self.sessions.get(str(p.get("sessionId")))
@@ -731,6 +1194,9 @@ class AcpServer:
             raise RpcError(INTERNAL_ERROR, s.error)
         if s.refused or s.last_stop == "refusal":
             return {"stopReason": "refusal"}
+        if _is_full_agent(s.agent):
+            s.emit_usage_update()
+            s.emit_session_info_update()
         return {"stopReason": "max_tokens" if s.last_stop == "length" else "end_turn"}
 
     def m_cancel(self, p: Dict[str, Any]) -> None:

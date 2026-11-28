@@ -20,7 +20,7 @@ import json
 import subprocess
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..tools.base import ToolDef, ToolError, text_result
 from . import Capability
@@ -39,12 +39,46 @@ def _options(session: Any) -> Dict[str, Any]:
     return o if isinstance(o, dict) else {}
 
 
-def advise(session: Any) -> str:
+def _fork_messages(session: Any) -> Tuple[str, List[Dict[str, Any]], int]:
+    """Build cache-preserving forked LLM context (systemPrompt + prior messages + advisor check)."""
+    from ..session import convert_to_llm
+    ctx = session.sessions.build_context()
+    llm_msgs = convert_to_llm(ctx.get("messages") or [])
+    chars = sum(len(json.dumps(m, ensure_ascii=False, default=str)) for m in llm_msgs)
+    sys_prompt = getattr(session, "last_system_prompt", "") or ""
+    if sys_prompt:
+        msgs = list(llm_msgs) + [{"role": "user", "content": ADVISOR, "timestamp": int(time.time() * 1000)}]
+        return sys_prompt, msgs, chars
+    msgs = list(llm_msgs) + [{"role": "user", "content": "Review the conversation above.", "timestamp": int(time.time() * 1000)}]
+    return ADVISOR, msgs, chars
+
+
+def _tool_activity_summary(session: Any, limit: int = 4000) -> str:
+    rows: List[str] = []
+    for e in session.sessions.get_branch()[-12:]:
+        if e.get("type") != "message":
+            continue
+        m = e["message"]
+        role = m.get("role")
+        if role == "assistant":
+            for b in m.get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "toolCall":
+                    rows.append(f"TOOL CALL {b.get('name')}({json.dumps(b.get('arguments') or {}, ensure_ascii=False)[:200]})")
+        elif role == "toolResult":
+            txt = "".join(b.get("text", "") for b in m.get("content") or [] if isinstance(b, dict) and b.get("type") == "text")
+            if txt.strip():
+                rows.append(f"TOOL RESULT ({m.get('toolName')}): {txt.strip()[:400]}")
+    out = "\n".join(rows)
+    return out[-limit:]
+
+
+def advise(session: Any, *, extra_context: str = "", min_chars: int = 200) -> str:
     """One review. Returns the advice, or '' when the work is on track or no review was possible."""
     from ..ai.stream import complete
     from .reflect import transcript
+    opt = _options(session)
     model = session.model
-    want = _options(session).get("model")
+    want = opt.get("model")
     if want and "/" in str(want):
         provider, _, mid = str(want).partition("/")
         try:
@@ -53,12 +87,25 @@ def advise(session: Any) -> str:
             pass
     if model is None:
         return ""
-    convo = transcript(session, MAX_TRANSCRIPT)
-    if len(convo) < 200:
-        return ""
-    msg = complete(model, {"systemPrompt": ADVISOR, "tools": [],
-                           "messages": [{"role": "user", "content": convo, "timestamp": int(time.time() * 1000)}]},
-                   {"apiKey": session.auth.get_api_key(model["provider"]), "maxTokens": 400})
+    if opt.get("use_fork_context") and hasattr(session, "sessions"):
+        sys_prompt, messages, chars = _fork_messages(session)
+        if extra_context and messages:
+            messages[-1] = {**messages[-1], "content": f"{extra_context}\n\n{messages[-1]['content']}"}
+            chars += len(extra_context)
+        if chars < min_chars:
+            return ""
+        req = {"systemPrompt": sys_prompt, "tools": [], "messages": messages}
+    else:
+        convo = transcript(session, MAX_TRANSCRIPT)
+        if extra_context:
+            activity = _tool_activity_summary(session)
+            parts = [p for p in (convo, activity, extra_context) if p]
+            convo = "\n\n".join(parts)[-MAX_TRANSCRIPT:]
+        if len(convo) < min_chars:
+            return ""
+        req = {"systemPrompt": ADVISOR, "tools": [],
+               "messages": [{"role": "user", "content": convo, "timestamp": int(time.time() * 1000)}]}
+    msg = complete(model, req, {"apiKey": session.auth.get_api_key(model["provider"]), "maxTokens": 400})
     if msg.get("stopReason") == "error":
         return ""
     text = "".join(b.get("text", "") for b in msg.get("content") or [] if b.get("type") == "text").strip()
@@ -68,25 +115,72 @@ def advise(session: Any) -> str:
     return text[:1000]
 
 
+def _deliver_advice(session: Any, text: str, steer_active: bool) -> None:
+    if not text:
+        return
+    if steer_active and getattr(session, "is_streaming", False) and hasattr(session, "steer"):
+        session.steer(f"[Advisor review of your recent work - take it into account] {text}")
+        session._notify({"type": "notice", "level": "info", "message": f"Advisor (steered): {text}"})
+    else:
+        session._advice = text
+        session._notify({"type": "notice", "level": "info", "message": f"Advisor: {text}"})
+
+
 def _advisor_setup(session: Any) -> str:
     _advisor_unload(session)
-    every = max(2, int(_options(session).get("every") or 6))
-    state = {"turns": 0}
+    opt = _options(session)
+    every = max(2, int(opt.get("every") or 6))
+    every_tool_calls = max(0, int(opt.get("every_tool_calls") or 0))
+    every_minutes = max(0.0, float(opt.get("every_minutes") or 0.0))
+    steer_active = bool(opt.get("steer_active", False))
+    state: Dict[str, Any] = {"turns": 0, "tool_calls": 0, "last_review_at": time.monotonic()}
+    session._advisor_state = state
     session._advice = None
 
     def on_event(ev: Dict[str, Any]) -> None:
-        if ev.get("type") != "agent_end":
+        etype = ev.get("type")
+        now_mono = time.monotonic()
+        if etype == "tool_execution_end":
+            state["tool_calls"] += 1
+            by_tools = every_tool_calls > 0 and (state["tool_calls"] % every_tool_calls == 0)
+            by_time = every_minutes > 0.0 and (now_mono - state["last_review_at"] >= every_minutes * 60.0)
+            if not (by_tools or by_time):
+                return
+            state["last_review_at"] = now_mono
+            res = ev.get("result") or {}
+            out_txt = "".join(b.get("text", "") for b in res.get("content") or [] if isinstance(b, dict) and b.get("type") == "text")
+            extra = f"LATEST TOOL ({ev.get('toolName')}): args={json.dumps(ev.get('args') or {}, ensure_ascii=False)[:200]} -> {out_txt[:400]}"
+            try:
+                text = advise(session, extra_context=extra, min_chars=20)
+            except Exception:
+                return
+            _deliver_advice(session, text, steer_active)
+            return
+
+        if etype == "turn_end" and every_minutes > 0.0:
+            if now_mono - state["last_review_at"] >= every_minutes * 60.0:
+                state["last_review_at"] = now_mono
+                try:
+                    text = advise(session, min_chars=20)
+                except Exception:
+                    return
+                _deliver_advice(session, text, steer_active)
+            return
+
+        if etype != "agent_end":
             return
         state["turns"] += 1
-        if state["turns"] % every:
+        by_turns = (state["turns"] % every == 0)
+        by_time = every_minutes > 0.0 and (now_mono - state["last_review_at"] >= every_minutes * 60.0)
+        if not (by_turns or by_time):
             return
+        state["last_review_at"] = now_mono
         try:
             text = advise(session)
         except Exception:
             return
-        if text:
-            session._advice = text
-            session._notify({"type": "notice", "level": "info", "message": f"Advisor: {text}"})
+        _deliver_advice(session, text, steer_active=False)
+
     session._advisor_unsub = session.subscribe(on_event)
     return ""
 

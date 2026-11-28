@@ -1,0 +1,15 @@
+{
+  "name": "enterprise",
+  "extends": "full",
+  "description": "Full harness plus Langfuse v4 OTLP tracing, versioned prompt registry, and enhanced Temporal retry defaults.",
+  "accent": "#ff9e64",
+  "capabilities": [
+    "+prompt-registry"
+  ],
+  "tracing": {
+    "protocol": "otlp"
+  },
+  "durable": {
+    "retries": 3
+  }
+}

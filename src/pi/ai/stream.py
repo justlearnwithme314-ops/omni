@@ -26,7 +26,9 @@ from .models import calculate_cost, empty_usage
 THINKING_BUDGETS = {"minimal": 1024, "low": 4096, "medium": 10240, "high": 24576, "xhigh": 32768, "max": 63999}
 OPENAI_EFFORT = {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
 ANTIGRAVITY_SUFFIX = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
-ANTIGRAVITY_SUFFIXED = ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-4-argon", "claude-sonnet-5-5", "claude-opus-5-5")
+ANTIGRAVITY_SUFFIXED = ("gemini-3.8-flash", "gemini-3.7-flash", "gemini-4-argon", "gemini-4-neon", "gemini-4-carbon",
+                        "gemini-4-hydrogen", "claude-sonnet-5-5", "claude-opus-5-5")
+ANTIGRAVITY_XHIGH = ("gemini-4-neon", "gemini-4-hydrogen")  # these also have an `-xhigh` wire model
 ANTIGRAVITY_RENAMES = {"gemini-3-flash": "gemini-3-flash-preview", "gemini-3-pro": "gemini-3-pro-preview"}
 USER_AGENT = "omni-pi/0.78"
 
@@ -583,7 +585,10 @@ def stream_google(model, context, options) -> Iterator[Dict[str, Any]]:
 def antigravity_wire_model(model_id: str, level: Optional[str]) -> str:
     mid = ANTIGRAVITY_RENAMES.get(model_id, model_id)
     if mid in ANTIGRAVITY_SUFFIXED:
-        mid = f"{mid}-{ANTIGRAVITY_SUFFIX.get(level or 'medium', 'medium') if level and level != 'off' else 'low'}"
+        suffix = ANTIGRAVITY_SUFFIX.get(level or 'medium', 'medium') if level and level != 'off' else 'low'
+        if level in ("xhigh", "max") and mid in ANTIGRAVITY_XHIGH:
+            suffix = "xhigh"
+        mid = f"{mid}-{suffix}"
     return mid
 
 

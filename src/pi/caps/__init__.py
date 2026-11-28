@@ -61,11 +61,13 @@ class Capability:
     origin: str = "builtin"                                             # "builtin" or the file a user module came from
     # (session, llm messages) -> replacement list or None; runs on every request, must not edit messages in place
     context: Optional[Callable[[Any, List[Dict[str, Any]]], Optional[List[Dict[str, Any]]]]] = None
+    # (session, preparation, custom_instructions) -> {"cancel": True} | {"compaction": {...}} | None
+    on_compact: Optional[Callable[[Any, Dict[str, Any], Optional[str]], Optional[Dict[str, Any]]]] = None
 
 
 CAPABILITIES: Dict[str, Capability] = {}
 _BUILTIN_MODULES = ["todo", "ask", "fetch", "memory", "task", "skills", "checkpoint", "hashline", "ast", "plan", "search",
-                    "hooks", "hermes_plugins", "tracing", "archive", "durable", "sandbox", "browser", "scheduler", "claude_compat", "openclaw_plugins", "diagnostics", "reflect", "approvals", "code_exec", "evolution", "code_nav", "rules", "budget", "github", "notify", "workflows", "process", "output", "inspect_file", "extras", "board", "guard", "review", "image_gen", "lsp", "nodes", "resilience", "voice", "polish", "hosts"]
+                    "hooks", "hermes_plugins", "tracing", "archive", "durable", "sandbox", "browser", "scheduler", "claude_compat", "openclaw_plugins", "opencode_compat", "prompt_registry", "diagnostics", "reflect", "approvals", "code_exec", "evolution", "code_nav", "rules", "budget", "github", "notify", "workflows", "process", "output", "inspect_file", "extras", "board", "guard", "review", "image_gen", "lsp", "nodes", "resilience", "voice", "polish", "snapcompact", "model_roles", "omp_tools", "mnemopi", "toolsets", "curator", "repo_map", "auto_verify", "worktree", "bridge", "hosts"]
 _loaded = False
 
 
@@ -172,11 +174,17 @@ def write_overlay(agent_dir: Path, overlay: Dict[str, bool]) -> None:
 
 
 def effective_profile(profile: Dict[str, Any], agent_dir: Path, use_overlay: bool = True) -> Dict[str, Any]:
-    """Profile with the user's overlay applied: feature ids land in `capabilities`, host switches edit their keys."""
+    """Profile with the user's global + per-profile overlays applied: feature ids land in `capabilities`, host switches edit their keys."""
     caps = load_builtin()
     prof = json.loads(json.dumps(profile))  # deep copy; profiles are plain data
     enabled = [c for c in prof.get("capabilities") or [] if isinstance(c, str)]
-    overlay = read_overlay(agent_dir) if use_overlay else {}
+    overlay = dict(read_overlay(agent_dir)) if use_overlay else {}
+    if use_overlay and prof.get("name"):
+        try:
+            from ..profiles import read_profile_overlay
+            overlay.update(read_profile_overlay(agent_dir, str(prof["name"])))
+        except Exception:
+            pass
     for cid, on in overlay.items():
         cap = caps.get(cid)
         if cap is None:
@@ -227,13 +235,43 @@ class CapabilityManager:
         self.unload()  # hosts started by a previous load (plugin processes, listeners) go first
         self.tools, self.owner, self.enabled, self.problems, self._prompts = {}, {}, [], {}, {}
         quiet: set = set()
-        for cid in s.profile.get("capabilities") or []:
+        raw_ids = [c for c in (s.profile.get("capabilities") or []) if isinstance(c, str)]
+        ordered: List[str] = []
+        visiting: set = set()
+        visited: set = set()
+        raw_set = set(raw_ids)
+
+        def visit(cid: str) -> None:
+            if cid in visited or cid in visiting:
+                return
+            visiting.add(cid)
+            cap_obj = caps.get(cid)
+            if cap_obj is not None:
+                for req in cap_obj.requires:
+                    if req in raw_set:
+                        visit(req)
+            visiting.discard(cid)
+            visited.add(cid)
+            ordered.append(cid)
+
+        for cid in raw_ids:
+            visit(cid)
+
+        for cid in ordered:
             cap = caps.get(cid)
             if cap is None:
                 self.problems[cid] = "unknown capability"
                 continue
             why = cap.available(s) if cap.available else None
-            lacking = [r for r in cap.requires if not self._wanted(r)]
+            lacking = []
+            for r in cap.requires:
+                req_cap = caps.get(r)
+                if req_cap is not None and req_cap.is_on is None:
+                    ok = r in self.enabled
+                else:
+                    ok = self._wanted(r)
+                if not ok:
+                    lacking.append(r)
             if lacking and not why:
                 why = f"needs {', '.join(lacking)} (turn it on with /capabilities {lacking[0]} on)"
                 quiet.discard(cid)
@@ -307,6 +345,18 @@ class CapabilityManager:
                 messages = r
         return messages
 
+    def on_compact(self, preparation: Dict[str, Any], custom_instructions: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """First enabled capability that supplies or cancels compaction wins."""
+        for cid, fn in self._each("on_compact"):
+            try:
+                r = fn(self.session, preparation, custom_instructions)
+            except Exception as e:
+                self.session.diagnostics.append(f"capability '{cid}' on_compact: {type(e).__name__}: {e}")
+                continue
+            if isinstance(r, dict) and (r.get("cancel") or isinstance(r.get("compaction"), dict)):
+                return r
+        return None
+
     def on_prompt(self, text: str):
         """(extra context to append, block reason). Hooks run in capability order; the first block wins."""
         extra: List[str] = []
@@ -328,6 +378,23 @@ class CapabilityManager:
             try:
                 for name, spec in (fn(self.session) or {}).items():
                     out.setdefault(name, spec)
+            except Exception:
+                continue
+        return out
+
+    def command_entries(self) -> List[tuple]:
+        """(cap_id, name, description) for every slash command exposed by enabled capabilities."""
+        out: List[tuple] = []
+        seen: set = set()
+        for cid, fn in self._each("commands"):
+            try:
+                for name, spec in (fn(self.session) or {}).items():
+                    name_s = str(name)
+                    if name_s in seen:
+                        continue
+                    seen.add(name_s)
+                    desc = str(spec[0] if isinstance(spec, (tuple, list)) and spec else "")
+                    out.append((cid, name_s, desc))
             except Exception:
                 continue
         return out
@@ -385,9 +452,23 @@ class CapabilityManager:
         return kept
 
     def cost(self, cap_id: str) -> int:
-        """Context tokens this capability adds to every request (tool schemas + prompt text), estimated."""
-        decl = [t.declaration() for n, t in self.tools.items() if self.owner.get(n) == cap_id]
-        return (estimate_tokens(decl) if decl else 0) + estimate_tokens(self._prompts.get(cap_id, ""))
+        """Context tokens this capability adds to every request (tool schemas + snippets + prompt/live_prompt text), estimated."""
+        owned = [t for n, t in self.tools.items() if self.owner.get(n) == cap_id]
+        decl = [t.declaration() for t in owned]
+        snippets = "\n".join(str(t.prompt_snippet) for t in owned if getattr(t, "prompt_snippet", None))
+        live = ""
+        cap = CAPABILITIES.get(cap_id)
+        if cap is not None and cap.live_prompt is not None and cap_id in self.enabled:
+            try:
+                live = str(cap.live_prompt(self.session) or "")
+            except Exception:
+                live = ""
+        return (
+            (estimate_tokens(decl) if decl else 0)
+            + estimate_tokens(snippets)
+            + estimate_tokens(self._prompts.get(cap_id, ""))
+            + estimate_tokens(live)
+        )
 
     def rows(self) -> List[Dict[str, Any]]:
         """Everything `/capabilities` shows, lightest-to-understand first: features, then host switches."""
@@ -401,15 +482,38 @@ class CapabilityManager:
                         "problem": self.problems.get(cid), "overridden": cid in overlay, "origin": cap.origin})
         return out
 
-    def toggle(self, cap_id: str, on: Optional[bool] = None) -> bool:
-        """Flip (or set) a capability in the user's overlay. Returns the new state. Caller reloads the session."""
+    def toggle(self, cap_id: str, on: Optional[bool] = None, per_profile: bool = False) -> bool:
+        """Flip (or set) a capability in the user's global or per-profile overlay. Returns the new state."""
         if cap_id not in load_builtin():
             raise KeyError(cap_id)
         s = self.session
         new = (not self.is_enabled(cap_id)) if on is None else bool(on)
+        cap = CAPABILITIES[cap_id]
+        if per_profile and s.profile.get("name"):
+            from ..profiles import read_profile_overlay, write_profile_overlay
+            pname = str(s.profile["name"])
+            overlay = read_profile_overlay(s.agent_dir, pname)
+            base_with_global = effective_profile(s.base_profile, s.agent_dir, use_overlay=False)
+            glob_ov = read_overlay(s.agent_dir)
+            for gid, gon in glob_ov.items():
+                gcap = CAPABILITIES.get(gid)
+                if gcap is None:
+                    continue
+                if gcap.apply is not None:
+                    gcap.apply(base_with_global, gon)
+                elif gon and gid not in base_with_global["capabilities"]:
+                    base_with_global["capabilities"].append(gid)
+                elif not gon and gid in base_with_global["capabilities"]:
+                    base_with_global["capabilities"].remove(gid)
+            base_on = cap.is_on(base_with_global) if cap.is_on is not None else cap_id in (base_with_global.get("capabilities") or [])
+            if new == base_on:
+                overlay.pop(cap_id, None)
+            else:
+                overlay[cap_id] = new
+            write_profile_overlay(s.agent_dir, pname, overlay)
+            return new
         overlay = read_overlay(s.agent_dir)
         base = effective_profile(s.base_profile, s.agent_dir, use_overlay=False)
-        cap = CAPABILITIES[cap_id]
         base_on = cap.is_on(base) if cap.is_on is not None else cap_id in (base.get("capabilities") or [])
         if new == base_on:
             overlay.pop(cap_id, None)  # same as the profile: no override needed

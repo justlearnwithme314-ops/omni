@@ -53,6 +53,8 @@ are `{"error": "..."}` with status 400 (bad request / path escape), 401 (token, 
 """
 from __future__ import annotations
 
+import ctypes
+import fnmatch
 import hashlib
 import hmac
 import http.client
@@ -69,13 +71,17 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 NODES_FILE = "nodes.json"
 STATE_DIR = ".omni-node"           # under the node's root
+POLICY_FILE = "policy.json"
 CLIENTS_FILE = "clients.json"
+DISCOVERY_PORT = 18766
 PAIR_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L
 PAIR_CODE_LENGTH = 8
 PAIR_TTL = 600                     # seconds
@@ -173,18 +179,191 @@ def run_command(command: str, cwd: Path, timeout: float) -> Dict[str, Any]:
     return {"exit_code": popen.returncode, "output": text[-MAX_OUTPUT:], "timed_out": timed_out, "truncated": truncated}
 
 
+def _has_pty() -> bool:
+    if os.name == "nt":
+        return False
+    try:
+        import pty  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _total_ram_bytes() -> Optional[int]:
+    try:
+        if os.name == "nt":
+            class _MemStat(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            st = _MemStat()
+            st.dwLength = ctypes.sizeof(_MemStat)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):  # type: ignore[attr-defined]
+                return int(st.ullTotalPhys)
+        elif Path("/proc/meminfo").is_file():
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) * 1024
+        elif sys.platform == "darwin":
+            r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=2)
+            if r.returncode == 0 and r.stdout.strip().isdigit():
+                return int(r.stdout.strip())
+    except Exception:
+        pass
+    return None
+
+
+def device_info() -> Dict[str, Any]:
+    """Return extended OS, CPU, RAM, and PTY capability metadata for this node."""
+    return {
+        "hostname": socket.gethostname(),
+        "os": platform.system(),
+        "os_release": platform.release(),
+        "arch": platform.machine(),
+        "cpu_count": os.cpu_count() or 1,
+        "ram_bytes": _total_ram_bytes(),
+        "pty": _has_pty(),
+        "python": platform.python_version(),
+    }
+
+
+def _norm_bin(tok: str) -> str:
+    name = os.path.basename(tok.strip("\"'")).lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name
+
+
+def _load_node_policy(root: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads((root / STATE_DIR / POLICY_FILE).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _run_pty_command(command: str, cwd: Path, timeout: float) -> Dict[str, Any]:
+    if not _has_pty():
+        res = run_command(command, cwd, timeout)
+        res["pty"] = False
+        return res
+    import pty
+    import select
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(
+            command, shell=True, cwd=str(cwd), stdin=slave, stdout=slave, stderr=slave, start_new_session=True
+        )
+    except OSError as e:
+        os.close(master)
+        os.close(slave)
+        raise NodeError(400, f"could not start pty: {e}") from None
+    os.close(slave)
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            timed_out = True
+            _kill_tree(proc)
+            break
+        rlist, _, _ = select.select([master], [], [], min(0.1, rem))
+        if rlist:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > MAX_OUTPUT * 4:
+                    del buf[:len(buf) - MAX_OUTPUT * 4]
+            except OSError:
+                break
+        elif proc.poll() is not None:
+            # drain remaining buffered bytes
+            while True:
+                r2, _, _ = select.select([master], [], [], 0.02)
+                if not r2:
+                    break
+                try:
+                    c2 = os.read(master, 4096)
+                    if not c2:
+                        break
+                    buf.extend(c2)
+                except OSError:
+                    break
+            break
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    try:
+        rc = proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        rc = proc.returncode
+    text = buf.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return {"exit_code": rc, "output": text[-MAX_OUTPUT:], "timed_out": timed_out,
+            "truncated": len(text) > MAX_OUTPUT, "pty": True}
+
+
 class Node:
     """The operations behind the endpoints; usable without HTTP."""
 
-    def __init__(self, root: str, allow_write: bool = True):
+    def __init__(self, root: str, allow_write: bool = True, allowed_commands: Optional[List[str]] = None):
         self.root = Path(root).expanduser().resolve()
         if not self.root.is_dir():
             raise ValueError(f"node root is not a directory: {self.root}")
         self.allow_write = allow_write
+        if allowed_commands is None:
+            pol = _load_node_policy(self.root)
+            raw = pol.get("allowed_commands") if pol.get("allowed_commands") is not None else pol.get("allowed_bins")
+            allowed_commands = list(raw) if isinstance(raw, list) else None
+        self.allowed_commands: Optional[List[str]] = (
+            [str(x).strip() for x in allowed_commands if str(x).strip()] if allowed_commands is not None else None
+        )
+        self._pty_sessions: Dict[str, Dict[str, Any]] = {}
+
+    def _check_allowed_command(self, command: str) -> None:
+        if self.allowed_commands is None:
+            return
+        from .caps.approvals import extract_command_bins
+        bins = extract_command_bins(command)
+        if not bins:
+            raise NodeError(403, "command could not be parsed for allowlist check")
+        for b in bins:
+            bn = _norm_bin(b)
+            raw_low = b.strip("\"'").lower()
+            ok = any(
+                fnmatch.fnmatch(raw_low, str(pat).strip().lower())
+                or fnmatch.fnmatch(bn, _norm_bin(str(pat)))
+                or bn == _norm_bin(str(pat))
+                for pat in self.allowed_commands
+            )
+            if not ok:
+                raise NodeError(403, f"command '{bn}' is not in this node's allowed_commands")
 
     def info(self, _p: Dict[str, Any]) -> Dict[str, Any]:
-        return {"hostname": socket.gethostname(), "platform": f"{platform.system()} {platform.release()}".strip(),
-                "root": str(self.root), "read_only": not self.allow_write}
+        out: Dict[str, Any] = {
+            "hostname": socket.gethostname(),
+            "platform": f"{platform.system()} {platform.release()}".strip(),
+            "root": str(self.root),
+            "read_only": not self.allow_write,
+            "pty": _has_pty(),
+            "device": device_info(),
+        }
+        if self.allowed_commands is not None:
+            out["allowed_commands"] = list(self.allowed_commands)
+        return out
 
     def exec(self, p: Dict[str, Any]) -> Dict[str, Any]:
         if not self.allow_write:
@@ -192,6 +371,7 @@ class Node:
         command = p.get("command")
         if not isinstance(command, str) or not command.strip():
             raise NodeError(400, "command is required")
+        self._check_allowed_command(command)
         try:
             timeout = float(p.get("timeout") or DEFAULT_TIMEOUT)
         except (TypeError, ValueError):
@@ -201,6 +381,23 @@ class Node:
         if not cwd.is_dir():
             raise NodeError(400, f"cwd is not a directory: {p.get('cwd')}")
         return run_command(command, cwd, timeout)
+
+    def pty(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        if not self.allow_write:
+            raise NodeError(403, "this node is read-only: commands are not allowed")
+        command = p.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise NodeError(400, "command is required")
+        self._check_allowed_command(command)
+        try:
+            timeout = float(p.get("timeout") or DEFAULT_TIMEOUT)
+        except (TypeError, ValueError):
+            raise NodeError(400, "timeout must be a number of seconds") from None
+        timeout = max(0.1, min(timeout, MAX_TIMEOUT))
+        cwd = resolve_under(self.root, p.get("cwd"))
+        if not cwd.is_dir():
+            raise NodeError(400, f"cwd is not a directory: {p.get('cwd')}")
+        return _run_pty_command(command, cwd, timeout)
 
     def read(self, p: Dict[str, Any]) -> Dict[str, Any]:
         target = resolve_under(self.root, p.get("path"))
@@ -477,7 +674,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError):
             return self._send(400, {"error": "the body must be a JSON object"})
         ops = {"/v1/info": srv.info, "/v1/exec": srv.node.exec, "/v1/read": srv.node.read,
-               "/v1/write": srv.node.write, "/v1/list": srv.node.list, "/v1/pair": srv.pair}
+               "/v1/write": srv.node.write, "/v1/list": srv.node.list, "/v1/pty": srv.node.pty, "/v1/pair": srv.pair}
         op = ops.get(path)
         if op is None:
             return self._send(404, {"error": f"no such endpoint: {self.path}"})
@@ -526,6 +723,7 @@ class NodeServer(http.server.ThreadingHTTPServer):
         self._pair_state = "open" if pair else "off"
         self._pair_deadline = _clock() + PAIR_TTL
         self._pair_failures = 0
+        self._beacon: Optional["NodeBeacon"] = None
 
     # -- TLS: accept plain, wrap without handshaking; the handler thread does the handshake
     def get_request(self) -> Tuple[Any, Any]:
@@ -626,6 +824,9 @@ class NodeServer(http.server.ThreadingHTTPServer):
         if self._stopped:
             return
         self._stopped = True
+        if self._beacon is not None:
+            self._beacon.shutdown()
+            self._beacon = None
         if self._thread is not None:
             super().shutdown()
             self._thread.join(timeout=5)
@@ -633,15 +834,287 @@ class NodeServer(http.server.ThreadingHTTPServer):
 
 
 def serve(root: str, host: str = "127.0.0.1", port: int = 8765, token: Optional[str] = None, allow_write: bool = True,
-          certfile: Optional[str] = None, keyfile: Optional[str] = None, pair: bool = False) -> NodeServer:
+          certfile: Optional[str] = None, keyfile: Optional[str] = None, pair: bool = False,
+          allowed_commands: Optional[List[str]] = None, announce: bool = False,
+          beacon_port: int = DISCOVERY_PORT) -> NodeServer:
     """Start a node server on a background thread and return it (`.url`, `.token`, `.shutdown()`).
     `port=0` picks a free port. Without a token a random one is generated. `certfile` + `keyfile` serve HTTPS
     (`.tls`, `.fingerprint`); `pair=True` opens pairing with a one-time code (`.pair_code`)."""
-    server = NodeServer((host, int(port)), Node(root, allow_write), token or secrets.token_urlsafe(24),
-                        certfile=certfile, keyfile=keyfile, pair=pair)
+    server = NodeServer((host, int(port)), Node(root, allow_write, allowed_commands=allowed_commands),
+                        token or secrets.token_urlsafe(24), certfile=certfile, keyfile=keyfile, pair=pair)
     server._thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True, name="omni-node-server")
     server._thread.start()
+    if announce:
+        server._beacon = NodeBeacon(
+            lambda: {
+                "app": "omni-node",
+                "name": default_client_name(),
+                "url": server.url,
+                "tls": server.tls,
+                "fingerprint": server.fingerprint,
+                "device": device_info(),
+            },
+            port=beacon_port,
+        )
+        server._beacon.start()
     return server
+
+
+# ------------------------------------------------------------------------------------------------ reverse WS tunnel
+class ReverseNodeServer:
+    """Connects outbound over WebSocket to a Gateway/Hub and serves /v1/* node commands over the tunnel."""
+
+    def __init__(self, gateway_ws_url: str, node: Node, name: str, token: str, *,
+                 fingerprint: Optional[str] = None, ca: Optional[str] = None, verify: bool = True,
+                 reconnect: bool = True, reconnect_delay: float = 0.25):
+        self.gateway_ws_url = gateway_ws_url
+        self.node = node
+        self.name = str(name)
+        self.token = str(token)
+        self.fingerprint = fingerprint
+        self.ca = ca
+        self.verify = verify
+        self.reconnect = reconnect
+        self.reconnect_delay = max(0.05, float(reconnect_delay))
+        self.connected = threading.Event()
+        self.last_error = ""
+        self._stop = threading.Event()
+        self._ws: Optional[Any] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def _ssl_context(self) -> Optional[ssl.SSLContext]:
+        if not self.gateway_ws_url.lower().startswith("wss://"):
+            return None
+        if self.ca:
+            return ssl.create_default_context(cafile=str(self.ca))
+        if self.fingerprint or not self.verify:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            return ctx
+        return None
+
+    def _dispatch_request(self, endpoint: str, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        ep = "/" + str(endpoint or "").strip("/")
+        ops = {
+            "/v1/info": self.node.info,
+            "/v1/exec": self.node.exec,
+            "/v1/read": self.node.read,
+            "/v1/write": self.node.write,
+            "/v1/list": self.node.list,
+            "/v1/pty": self.node.pty,
+        }
+        fn = ops.get(ep)
+        if fn is None:
+            return 404, {"error": f"no such endpoint: {ep}"}
+        try:
+            return 200, fn(payload if isinstance(payload, dict) else {})
+        except NodeError as e:
+            return e.status, {"error": str(e)}
+        except Exception as e:
+            return 500, {"error": f"{type(e).__name__}: {e}"}
+
+    def _run_once(self) -> None:
+        from .gateway import ws_connect
+        ws = ws_connect(
+            self.gateway_ws_url,
+            headers={"Authorization": f"Bearer {self.token}", "X-Omni-Node-Name": self.name},
+            timeout=15.0,
+            ssl_context=self._ssl_context(),
+            verify=self.verify,
+        )
+        self._ws = ws
+        try:
+            if self.fingerprint and hasattr(ws.sock, "getpeercert"):
+                der = ws.sock.getpeercert(binary_form=True) or b""
+                got = format_fingerprint(der)
+                if not hmac.compare_digest(normalize_fingerprint(got), normalize_fingerprint(self.fingerprint)):
+                    raise PinError(f"certificate fingerprint mismatch: expected {self.fingerprint}, got {got}")
+            ws.send_json({"type": "node_register", "name": self.name, "token": self.token, "info": self.node.info({})})
+            reg_op, reg_raw = ws.recv(timeout=10.0)
+            if reg_op != 0x1:
+                raise ConnectionError("hub did not acknowledge node_register")
+            ack = json.loads(reg_raw.decode("utf-8"))
+            if not ack.get("ok"):
+                raise NodeError(401, str(ack.get("error") or "registration rejected"))
+            self.last_error = ""
+            self.connected.set()
+            while not self._stop.is_set():
+                try:
+                    op, raw = ws.recv(timeout=0.3, raise_timeout=True)
+                except (TimeoutError, OSError) as exc:
+                    if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+                        continue
+                    raise
+                if op is None or op == 0x8:
+                    break
+                if op != 0x1:
+                    continue
+                pkt = json.loads(raw.decode("utf-8", errors="replace"))
+                if not isinstance(pkt, dict):
+                    continue
+                ptype = pkt.get("type")
+                if ptype == "ping":
+                    ws.send_json({"type": "pong", "ts": time.time()})
+                    continue
+                if ptype == "node_request":
+                    rid = pkt.get("id")
+                    status, res = self._dispatch_request(str(pkt.get("endpoint") or ""), pkt.get("payload") or {})
+                    if status >= 400:
+                        ws.send_json({"type": "node_response", "id": rid, "status": status, "error": res.get("error", "error")})
+                    else:
+                        ws.send_json({"type": "node_response", "id": rid, "status": 200, "result": res})
+        finally:
+            self.connected.clear()
+            try:
+                ws.close()
+            except Exception:
+                pass
+            if self._ws is ws:
+                self._ws = None
+
+    def start(self) -> "ReverseNodeServer":
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop.clear()
+
+        def loop() -> None:
+            while not self._stop.is_set():
+                try:
+                    self._run_once()
+                except Exception as e:
+                    self.last_error = f"{type(e).__name__}: {e}"
+                if not self.reconnect or self._stop.wait(self.reconnect_delay):
+                    break
+
+        self._thread = threading.Thread(target=loop, daemon=True, name=f"omni-node-reverse-{self.name}")
+        self._thread.start()
+        return self
+
+    def wait_connected(self, timeout: float = 5.0) -> bool:
+        return self.connected.wait(timeout)
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        ws = self._ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+
+class ReverseNodeHub:
+    """Lightweight standalone WebSocket+HTTP hub for testing or hosting reverse-tunneled nodes."""
+
+    def __init__(self, token: str, host: str = "127.0.0.1", port: int = 0):
+        from .gateway import Gateway, GatewayControlWS
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory(prefix="omni-node-hub-")
+        self._gw = Gateway(Path(self._tmp.name), config={"channels": {}})
+        self._ctrl = GatewayControlWS(self._gw, host=host, port=port, token=token)
+        self.token = token
+        self.host = host
+        self.port = int(self._ctrl.port or 0)
+        self.ws_url = f"ws://{host}:{self.port}/ws"
+        self.url = f"http://{host}:{self.port}"
+
+    def nodes(self) -> Dict[str, Dict[str, Any]]:
+        return self._ctrl.reverse_nodes()
+
+    def request(self, name: str, endpoint: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 30.0) -> Dict[str, Any]:
+        status, res = self._ctrl.forward_node_http(name, endpoint, payload or {}, timeout=timeout)
+        if status >= 400:
+            raise NodeError(status, str(res.get("error") or "node error"))
+        return res
+
+    def shutdown(self) -> None:
+        self._ctrl.stop()
+        self._gw.stop()
+        self._tmp.cleanup()
+
+
+# ------------------------------------------------------------------------------------------------ UDP discovery beacon
+class NodeBeacon:
+    """Lightweight opt-in UDP discovery responder for LAN nodes."""
+
+    def __init__(self, info_fn: Any, port: int = DISCOVERY_PORT, host: str = "0.0.0.0"):
+        self.info_fn = info_fn
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((host, int(port)))
+        self.sock.settimeout(0.2)
+        self.port = int(self.sock.getsockname()[1])
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> "NodeBeacon":
+        def loop() -> None:
+            while not self._stop.is_set():
+                try:
+                    data, addr = self.sock.recvfrom(1024)
+                except (socket.timeout, TimeoutError):
+                    continue
+                except OSError:
+                    break
+                if data.strip().startswith(b"OMNI_NODE_DISCOVER"):
+                    try:
+                        payload = json.dumps(self.info_fn(), ensure_ascii=False).encode("utf-8")
+                        self.sock.sendto(payload, addr)
+                    except OSError:
+                        pass
+
+        self._thread = threading.Thread(target=loop, daemon=True, name="omni-node-beacon")
+        self._thread.start()
+        return self
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+            self._thread = None
+
+
+def discover_lan_nodes(timeout: float = 0.8, port: int = DISCOVERY_PORT,
+                       target_addr: str = "255.255.255.255") -> List[Dict[str, Any]]:
+    """Broadcast a lightweight UDP discovery probe and return responding nodes."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    found: List[Dict[str, Any]] = []
+    seen = set()
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.15)
+        sock.sendto(b"OMNI_NODE_DISCOVER", (target_addr, int(port)))
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while time.monotonic() < deadline:
+            try:
+                data, addr = sock.recvfrom(8192)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                break
+            try:
+                item = json.loads(data.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(item, dict) or item.get("app") != "omni-node":
+                continue
+            key = (item.get("url"), item.get("hostname"), addr[0])
+            if key in seen:
+                continue
+            seen.add(key)
+            item.setdefault("remote_addr", addr[0])
+            found.append(item)
+    finally:
+        sock.close()
+    return found
 
 
 # ------------------------------------------------------------------------------------------------ nodes.json
@@ -671,15 +1144,18 @@ def save_nodes(agent_dir: Any, nodes: Dict[str, Dict[str, Any]]) -> None:
 
 # ------------------------------------------------------------------------------------------------ cli
 USAGE = """usage: omni node serve [--root DIR] [--host H] [--port N] [--token T] [--read-only]
-                       [--cert FILE --key FILE | --self-signed] [--pair]
+                       [--allow-bin BIN[,BIN...]] [--announce] [--cert FILE --key FILE | --self-signed] [--pair]
        omni node serve --root DIR --revoke CLIENT
+       omni node connect GATEWAY_WS_URL --name NAME --token TOKEN [--root DIR] [--read-only] [--allow-bin BIN[,BIN...]]
+       omni node discover [--timeout S] [--port N]
        omni node list
        omni node add NAME URL TOKEN [--fingerprint sha256:..] [--ca FILE]   (TOKEN may be $ENV_VAR)
        omni node pair NAME URL CODE [--fingerprint sha256:..] [--ca FILE]
        omni node remove NAME"""
 
 
-def _options(args: List[str], valued: Tuple[str, ...], flags: Tuple[str, ...]) -> Tuple[Dict[str, Any], List[str]]:
+def _options(args: List[str], valued: Tuple[str, ...], flags: Tuple[str, ...],
+             repeatable: Tuple[str, ...] = ()) -> Tuple[Dict[str, Any], List[str]]:
     """-> ({option: value or True}, positional). Raises ValueError with a message for the user."""
     opts: Dict[str, Any] = {}
     rest: List[str] = []
@@ -695,7 +1171,10 @@ def _options(args: List[str], valued: Tuple[str, ...], flags: Tuple[str, ...]) -
                 if i >= len(args):
                     raise ValueError(f"{a} needs a value")
                 value = args[i]
-            opts[key] = value
+            if key in repeatable:
+                opts.setdefault(key, []).append(value)
+            else:
+                opts[key] = value
         elif a.startswith("--"):
             raise ValueError(f"unknown option: {a}")
         else:
@@ -704,9 +1183,23 @@ def _options(args: List[str], valued: Tuple[str, ...], flags: Tuple[str, ...]) -
     return opts, rest
 
 
+def _parse_allow_bins(raw_opt: Any) -> Optional[List[str]]:
+    if raw_opt is None:
+        return None
+    items = raw_opt if isinstance(raw_opt, list) else [raw_opt]
+    out: List[str] = []
+    for it in items:
+        for part in str(it).split(","):
+            s = part.strip()
+            if s:
+                out.append(s)
+    return out
+
+
 def _serve_cli(args: List[str]) -> int:
     try:
-        opts, rest = _options(args, ("root", "host", "port", "token", "cert", "key", "revoke"), ("read-only", "self-signed", "pair"))
+        opts, rest = _options(args, ("root", "host", "port", "token", "cert", "key", "revoke", "allow-bin"),
+                              ("read-only", "self-signed", "pair", "announce"), repeatable=("allow-bin",))
         if rest:
             raise ValueError(f"unexpected argument: {rest[0]}")
         port = int(opts.get("port", 8765))
@@ -732,9 +1225,14 @@ def _serve_cli(args: List[str]) -> int:
     if bool(cert) != bool(key):
         print(f"--cert and --key go together\n{USAGE}")
         return 2
+    extra_kw: Dict[str, Any] = {}
+    if "allow-bin" in opts:
+        extra_kw["allowed_commands"] = _parse_allow_bins(opts["allow-bin"])
+    if opts.get("announce"):
+        extra_kw["announce"] = True
     try:
         server = serve(root, host, port, opts.get("token"), allow_write=not opts.get("read-only"),
-                       certfile=cert, keyfile=key, pair=bool(opts.get("pair")))
+                       certfile=cert, keyfile=key, pair=bool(opts.get("pair")), **extra_kw)
     except (OSError, ValueError, OverflowError, ssl.SSLError) as e:
         print(f"could not start the node server: {e}")
         return 1
@@ -759,6 +1257,76 @@ def _serve_cli(args: List[str]) -> int:
         pass
     finally:
         server.shutdown()
+    return 0
+
+
+def _connect_cli(args: List[str]) -> int:
+    try:
+        opts, rest = _options(
+            args,
+            ("name", "token", "root", "allow-bin", "fingerprint", "ca"),
+            ("read-only", "no-reconnect"),
+            repeatable=("allow-bin",),
+        )
+        if len(rest) != 1:
+            raise ValueError("gateway WebSocket URL is required")
+        ws_url = rest[0]
+        if not ws_url.lower().startswith(("ws://", "wss://")):
+            raise ValueError(f"gateway URL must start with ws:// or wss://, not {ws_url!r}")
+    except ValueError as e:
+        print(f"{e}\n{USAGE}")
+        return 2
+    name = str(opts.get("name") or default_client_name())
+    tok = str(opts.get("token") or "")
+    if tok.startswith("$"):
+        tok = os.environ.get(tok[1:], "")
+    if not tok:
+        print(f"--token is required\n{USAGE}")
+        return 2
+    root = str(opts.get("root") or ".")
+    allowed = _parse_allow_bins(opts.get("allow-bin"))
+    try:
+        node = Node(root, allow_write=not opts.get("read-only"), allowed_commands=allowed)
+        rev = ReverseNodeServer(
+            ws_url, node, name, tok,
+            fingerprint=opts.get("fingerprint"), ca=opts.get("ca"),
+            reconnect=not opts.get("no-reconnect"),
+        )
+        rev.start()
+    except (OSError, ValueError) as e:
+        print(f"could not start reverse node: {e}")
+        return 1
+    if not rev.wait_connected(timeout=5.0):
+        print(f"warning: still connecting to {ws_url} ({rev.last_error or 'waiting'})")
+    else:
+        print(f"Omni reverse node '{name}' connected to {ws_url} (root {node.root})")
+    try:
+        while rev._thread is not None and rev._thread.is_alive():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        rev.shutdown()
+    return 0
+
+
+def _discover_cli(args: List[str]) -> int:
+    try:
+        opts, rest = _options(args, ("timeout", "port", "host"), ())
+        if rest:
+            raise ValueError(f"unexpected argument: {rest[0]}")
+        timeout = float(opts.get("timeout", 0.8))
+        port = int(opts.get("port", DISCOVERY_PORT))
+        target = str(opts.get("host", "255.255.255.255"))
+    except ValueError as e:
+        print(f"{e}\n{USAGE}")
+        return 2
+    found = discover_lan_nodes(timeout=timeout, port=port, target_addr=target)
+    if not found:
+        print("No LAN Omni nodes discovered.")
+        return 0
+    for item in found:
+        print(f"{item.get('name', '?'):<16} {item.get('url', '')}  ({item.get('device', {}).get('os', '')})")
     return 0
 
 
@@ -811,6 +1379,10 @@ def cli(argv: List[str], agent_dir: Any = None) -> int:
         return 0
     if sub == "serve":
         return _serve_cli(args[1:])
+    if sub == "connect":
+        return _connect_cli(args[1:])
+    if sub == "discover":
+        return _discover_cli(args[1:])
     if sub not in ("list", "add", "remove", "pair"):
         print(f"unknown node command: {sub}\n{USAGE}")
         return 2
@@ -846,7 +1418,7 @@ def cli(argv: List[str], agent_dir: Any = None) -> int:
             print(USAGE)
             return 2
         name, url = rest[0], rest[1].rstrip("/")
-        if not url.startswith(("http://", "https://")):
+        if not url.startswith(("http://", "https://", "reverse://")):
             print(f"URL must start with http:// or https://, not {url!r}")
             return 2
         if (opts.get("fingerprint") or opts.get("ca")) and not url.startswith("https://"):

@@ -308,6 +308,17 @@ def cmd_login(args, keyring: Keyring):
     print(f"[✓] Key successfully added for provider '{provider}' (id: {key_id})")
 
 
+def cmd_keys(args, keyring: Keyring):
+    rows = keyring.list_keys(provider=getattr(args, "provider", None))
+    if not rows:
+        print("No stored API credentials in keyring.")
+        return
+    print("\n=== Omni Keyring Credentials ===")
+    for r in rows:
+        status = f"BLOCKED ({r.get('block_reason')})" if r.get("is_blocked") else ("ACTIVE" if r.get("is_active") else "INACTIVE")
+        print(f"  • {r['provider']:<18} {r['key_id']:<28} prio={r.get('priority', 0)} [{status}]")
+
+
 def cmd_plugins(args, config: HarnessConfig):
     bus = EventBus()
     registry = MasterToolRegistry(config=config, event_bus=bus)

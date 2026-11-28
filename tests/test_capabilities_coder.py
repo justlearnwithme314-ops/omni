@@ -132,7 +132,7 @@ class TestHashline(CapCase):
         s = self.session(capabilities=["hashline"])
         cases = {
             f"[m.py#{self.tag}]\nPUT 2:\n-    return 1\n+    return 9": "never removed",
-            f"[m.py#{self.tag}]\nPUT 4*:\n+x": "block operations",
+            f"[m.py#{self.tag}]\nPUT <4*:\n+x": "not supported",
             f"[m.py#{self.tag}]\nPUT 9.=12:\n+x": "outside the file (1-7)",
             f"[m.py#{self.tag}]\nPUT 1.=3:\n+x\nPUT 2.=4:\n+y": "overlap",
             f"[m.py#{self.tag}]\nPUT >2 @nope": "register @nope is empty",

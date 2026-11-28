@@ -186,10 +186,17 @@ def resolve_command(cmd: List[str]) -> Optional[List[str]]:
     return [exe, *cmd[1:]]
 
 
-def _overrides(session: Any) -> Dict[str, List[str]]:
+def _lsp_config(session: Any) -> Dict[str, Any]:
     raw = session.profile.get("lsp") if isinstance(getattr(session, "profile", None), dict) else None
+    return raw if isinstance(raw, dict) else {}
+
+
+def _overrides(session: Any) -> Dict[str, List[str]]:
+    raw = _lsp_config(session)
     out: Dict[str, List[str]] = {}
-    for k, v in (raw or {}).items() if isinstance(raw, dict) else []:
+    for k, v in raw.items():
+        if k in ("writethrough", "writethrough_wait"):
+            continue
         if isinstance(v, str):
             v = v.split()
         if isinstance(v, list) and v:
@@ -270,7 +277,10 @@ class Server:
                     "textDocument": {"synchronization": {"didSave": False}, "publishDiagnostics": {},
                                      "diagnostic": {"dynamicRegistration": False, "relatedDocumentSupport": False},
                                      "hover": {"contentFormat": ["plaintext", "markdown"]},
-                                     "definition": {"linkSupport": True}, "references": {},
+                                     "definition": {"linkSupport": True},
+                                     "typeDefinition": {"linkSupport": True},
+                                     "implementation": {"linkSupport": True},
+                                     "references": {},
                                      "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
                                      "rename": {"prepareSupport": False},
                                      "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": kinds}},
@@ -278,7 +288,8 @@ class Server:
                                                     "resolveSupport": {"properties": ["edit"]}},
                                      "formatting": {}},
                     "workspace": {"symbol": {}, "workspaceFolders": True, "configuration": True,
-                                  "workspaceEdit": {"documentChanges": True}}}}, timeout=INIT_TIMEOUT)
+                                  "workspaceEdit": {"documentChanges": True},
+                                  "fileOperations": {"willRename": True, "didRename": True}}}}, timeout=INIT_TIMEOUT)
             self.capabilities = (result or {}).get("capabilities") or {}
             chosen = self.capabilities.get("positionEncoding")
             self.encoding = chosen if chosen in ("utf-32", "utf-16", "utf-8") else "utf-16"
@@ -801,10 +812,116 @@ def _tools(session: Any) -> Dict[str, ToolDef]:
                 return text_result(f"No symbols match '{query}'.", {"count": 0})
             return text_result(f"{len(rows)} symbol(s) matching '{query}':\n{_capped(rows)}", {"count": len(rows)})
 
-        if action not in ("definition", "references", "hover", "symbols", "diagnostics", "rename", "code_actions",
-                          "apply_action", "format"):
-            raise ToolError("action must be definition, references, hover, symbols, workspace_symbols, diagnostics, rename, "
-                            "code_actions, apply_action, format or status")
+        if action == "reload":
+            reg = registry(session)
+            if p.get("path"):
+                path = target(p)
+                lang, language_id = language_of(session, path)
+                old_srv = reg.pop(lang, None)
+                if old_srv is not None:
+                    old_srv.stop()
+                srv, language_id = server_for(session, path)
+                srv.open(path, language_id)
+                return text_result(f"Reloaded {lang} language server ({srv.name}).", {"reloaded": [lang]})
+            stopped = sorted(reg.keys())
+            _unload(session)
+            return text_result(
+                f"Reloaded LSP servers ({', '.join(stopped) if stopped else 'none running'}).",
+                {"reloaded": stopped},
+            )
+
+        if action == "capabilities":
+            if p.get("path"):
+                srv, _ = server_for(session, target(p))
+                caps_map = {srv.lang: srv.capabilities}
+            else:
+                caps_map = {k: s.capabilities for k, s in registry(session).items() if s.running}
+                if not caps_map:
+                    raise ToolError("no language server is running yet. Pass `path` to start one.")
+            return text_result(json.dumps(caps_map, indent=2, ensure_ascii=False), {"capabilities": caps_map})
+
+        if action == "request":
+            method = str(p.get("method") or "").strip()
+            if not method:
+                raise ToolError("method is required for request")
+            req_params = p.get("params")
+            if isinstance(req_params, str):
+                try:
+                    req_params = json.loads(req_params)
+                except ValueError as e:
+                    raise ToolError(f"params must be valid JSON: {e}") from None
+            if p.get("path"):
+                path = target(p)
+                srv, language_id = server_for(session, path)
+                srv.open(path, language_id)
+            else:
+                servers = [s for s in registry(session).values() if s.running]
+                if not servers:
+                    raise ToolError("no language server is running yet. Pass `path` to start one.")
+                srv = servers[0]
+            res = srv.request(method, req_params, signal=signal)
+            return text_result(json.dumps(res, indent=2, ensure_ascii=False), {"method": method, "result": res})
+
+        if action == "rename_file":
+            old_path = target(p)
+            raw_new = str(p.get("new_path") or "").strip()
+            if not raw_new:
+                raise ToolError("new_path is required for rename_file")
+            new_path = os.path.realpath(resolve_to_cwd(raw_new, session.cwd))
+            root = os.path.normcase(os.path.realpath(session.cwd))
+            try:
+                inside = os.path.commonpath([root, os.path.normcase(new_path)]) == root
+            except ValueError:
+                inside = False
+            if not inside:
+                raise ToolError(f"refused: new_path {raw_new} is outside the project ({session.cwd}).")
+            if os.path.exists(new_path):
+                raise ToolError(f"destination already exists: {raw_new}")
+            srv, language_id = server_for(session, old_path)
+            old_uri, _txt, _sent = srv.open(old_path, language_id)
+            new_uri = path_to_uri(new_path)
+            will_params = {"files": [{"oldUri": old_uri, "newUri": new_uri}]}
+            edits: List[Tuple[str, Dict[str, Any]]] = []
+            others: List[str] = []
+            try:
+                we = srv.request("workspace/willRenameFiles", will_params, signal=signal)
+                if isinstance(we, dict):
+                    edits, others = split_workspace_edit(we, lines)
+            except ToolError as e:
+                if _aborted(signal) or not srv.running:
+                    raise
+                if "not found" not in str(e).lower() and "unsupported" not in str(e).lower() and "method" not in str(e).lower():
+                    pass
+            do_apply = True if p.get("apply") is None else flag(p.get("apply"))
+            if not do_apply:
+                return text_result(
+                    f"Preview rename_file {lines.rel(old_path)} -> {lines.rel(new_path)} ({len(edits)} edit(s)). Pass apply: true to apply.",
+                    {"oldPath": lines.rel(old_path), "newPath": lines.rel(new_path), "edits": len(edits), "applied": False},
+                )
+            for check_p in (old_path, new_path):
+                why = session.caps.gate("edit", {"path": check_p})
+                if why:
+                    raise ToolError(f"rename_file refused: {why}")
+            written = apply_edits(session, srv, edits, lines) if edits and not others else []
+            os.makedirs(os.path.dirname(new_path), exist_ok=True)
+            os.replace(old_path, new_path)
+            srv.docs.pop(old_uri, None)
+            try:
+                srv.notify("workspace/didRenameFiles", will_params)
+            except ToolError:
+                pass
+            srv.open(new_path, language_id)
+            return text_result(
+                f"Renamed file {lines.rel(old_path)} -> {lines.rel(new_path)}"
+                + (f" ({len(edits)} edit(s) across {', '.join(written)})" if written else "") + ".",
+                {"oldPath": lines.rel(old_path), "newPath": lines.rel(new_path), "files": written, "applied": True},
+            )
+
+        if action not in ("definition", "type_definition", "implementation", "references", "hover", "symbols",
+                          "diagnostics", "rename", "code_actions", "apply_action", "format"):
+            raise ToolError("action must be definition, type_definition, implementation, references, hover, symbols, "
+                            "workspace_symbols, diagnostics, rename, rename_file, code_actions, apply_action, format, "
+                            "reload, capabilities, request or status")
         path = target(p)
         srv, language_id = server_for(session, path)
         before = srv.published.get(path_to_uri(path), 0)
@@ -944,15 +1061,26 @@ def _tools(session: Any) -> Dict[str, ToolDef]:
                 return text_result(f"Nothing to show at {at}.", {"found": False})
             return text_result(f"{at}\n{body[:4000]}", {"found": True})
 
-        if action in ("definition", "references"):
+        if action in ("definition", "type_definition", "implementation", "references"):
             if action == "references":
                 params["context"] = {"includeDeclaration": True}
-            locs = _locations(srv.request(f"textDocument/{action}", params, signal=signal))
+            rpc_method = {
+                "definition": "textDocument/definition",
+                "type_definition": "textDocument/typeDefinition",
+                "implementation": "textDocument/implementation",
+                "references": "textDocument/references",
+            }[action]
+            locs = _locations(srv.request(rpc_method, params, signal=signal))
             if not locs:
                 return text_result(f"No {action} found for {at}. Check the line and symbol.", {"count": 0})
             rows = [lines.row(u, r) for u, r in locs]
-            return text_result(f"{len(rows)} {'definition(s)' if action == 'definition' else 'reference(s)'} for {at}:\n{_capped(rows)}",
-                               {"count": len(rows)})
+            noun = {
+                "definition": "definition(s)",
+                "type_definition": "type definition(s)",
+                "implementation": "implementation(s)",
+                "references": "reference(s)",
+            }[action]
+            return text_result(f"{len(rows)} {noun} for {at}:\n{_capped(rows)}", {"count": len(rows)})
 
         new_name = str(p.get("new_name") or "").strip()
         if not new_name:
@@ -979,25 +1107,67 @@ def _tools(session: Any) -> Dict[str, ToolDef]:
 
     return {"lsp": ToolDef(
         name="lsp", label="LSP",
-        description="Ask the project's language server (precise where grep guesses). Actions: definition, references, "
-                    "hover (path, line, and column or symbol: the name as written on that line), symbols(path) for a file "
-                    "outline, workspace_symbols(query, path?), diagnostics(path) for errors after an edit, "
+        description="Ask the project's language server (precise where grep guesses). Actions: definition, type_definition, "
+                    "implementation, references, hover (path, line, and column or symbol: the name as written on that line), "
+                    "symbols(path) for a file outline, workspace_symbols(query, path?), diagnostics(path) for errors after an edit, "
                     "rename(path, line, symbol, new_name) which previews the edits (apply: true writes them), "
-                    "code_actions(path, line, column or symbol optional) listing quick fixes/refactors, "
-                    "apply_action(path, line, index) writing one, format(path), status. "
+                    "rename_file(path, new_path, apply?), code_actions(path, line, column or symbol optional) listing quick "
+                    "fixes/refactors, apply_action(path, line, index) writing one, format(path), reload(path?), "
+                    "capabilities(path?), request(method, params?, path?), status. "
                     "Lines and columns are 1-based. Results are `path:line:col  source line`.",
         parameters={"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbols",
-                                                  "diagnostics", "rename", "code_actions", "apply_action", "format", "status"]},
-            "path": {"type": "string"}, "line": {"type": "integer", "description": "1-based"},
+            "action": {"type": "string", "enum": [
+                "definition", "type_definition", "implementation", "references", "hover", "symbols", "workspace_symbols",
+                "diagnostics", "rename", "rename_file", "code_actions", "apply_action", "format",
+                "reload", "capabilities", "request", "status"]},
+            "path": {"type": "string"}, "new_path": {"type": "string"},
+            "line": {"type": "integer", "description": "1-based"},
             "column": {"type": "integer", "description": "1-based; or give symbol instead"},
             "symbol": {"type": "string", "description": "the name as it appears on that line"},
             "query": {"type": "string"}, "new_name": {"type": "string"},
+            "method": {"type": "string", "description": "request: raw LSP JSON-RPC method name"},
+            "params": {"description": "request: raw LSP JSON-RPC params"},
             "apply": {"type": "boolean", "description": "rename: write the edits (default false: preview)"},
             "index": {"type": "integer", "description": "apply_action: number from code_actions, same line/column/symbol"},
             "seconds": {"type": "number", "description": "diagnostics: how long to wait for the server (default 4)"}},
             "required": ["action"]},
         execute=execute, prompt_snippet="Go to definition, find references, diagnostics via a language server")}
+
+
+def _after_tool(session: Any, tool_name: str, args: Dict[str, Any], result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Opt-in post-edit writethrough: notify LSP via didChange and attach diagnostics when `lsp.writethrough` is truthy."""
+    cfg = _lsp_config(session)
+    if not cfg.get("writethrough") or tool_name not in ("write", "edit") or result.get("isError"):
+        return None
+    raw_path = str((args or {}).get("path") or "").strip()
+    if not raw_path:
+        return None
+    path = resolve_to_cwd(raw_path, session.cwd)
+    if not os.path.isfile(path):
+        return None
+    try:
+        srv, language_id = server_for(session, path)
+        before = srv.published.get(path_to_uri(path), 0)
+        uri, _text, sent = srv.open(path, language_id)
+        wait = float(cfg.get("writethrough_wait") or 1.5)
+        found, _fresh = current_diagnostics(srv, uri, before, sent, wait)
+    except ToolError:
+        return None
+    if not found:
+        return None
+    lines = _Lines(session)
+    lines.enc = srv.encoding
+    found.sort(key=lambda d: (d.get("severity") or 1, ((d.get("range") or {}).get("start") or {}).get("line") or 0))
+    rows = []
+    for d in found:
+        tag = " ".join(str(x) for x in (d.get("source"), d.get("code")) if x not in (None, ""))
+        rows.append(lines.row(uri, d.get("range") or {}, f"{SEVERITY.get(d.get('severity') or 1, 'error')}: "
+                              f"{' '.join(str(d.get('message') or '').split())[:300]}" + (f"  [{tag}]" if tag else "")))
+    note = f"\n[LSP writethrough diagnostics ({len(found)})]:\n{_capped(rows)}"
+    content = list(result.get("content") or []) + [{"type": "text", "text": note}]
+    details = dict(result.get("details") or {}) if isinstance(result.get("details"), dict) else {}
+    details["diagnostics"] = found
+    return {**result, "content": content, "details": details}
 
 
 def _unload(session: Any) -> None:
@@ -1010,6 +1180,7 @@ def _unload(session: Any) -> None:
 
 
 CAPABILITIES = [Capability("lsp", "Language servers", "Definitions, references, hover, symbols, diagnostics, renames, code "
-                           "actions and formatting from a real language server.", "Oh My Pi lsp tool", tools=_tools, unload=_unload,
+                           "actions and formatting from a real language server.", "Oh My Pi lsp tool", tools=_tools,
+                           after_tool=_after_tool, unload=_unload,
                            commands=lambda s: {"lsp": ("Show running language servers and which are installed",
                                                        lambda _a: describe(s))})]

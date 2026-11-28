@@ -106,9 +106,10 @@ def _unload(session: Any) -> None:
 
 def discover(session: Any) -> List[Dict[str, Any]]:
     from ..profiles import PROJECT_ROOT
-    roots = [Path.home() / ".openclaw" / "extensions", PROJECT_ROOT / "plugins" / "openclaw"]
+    roots = [Path(session.agent_dir) / "openclaw-plugins", Path.home() / ".openclaw" / "extensions", PROJECT_ROOT / "plugins" / "openclaw"]
     if session.trusted:
         roots.append(Path(session.cwd) / ".openclaw" / "extensions")
+        roots.append(Path(session.cwd) / ".omni" / "openclaw-plugins")
     extra = session.profile.get("openclaw_plugin_dirs")
     if isinstance(extra, list):
         roots = [Path(os.path.expanduser(str(e))) for e in extra] + (roots if session.profile.get("openclaw_default_dirs", True) else [])

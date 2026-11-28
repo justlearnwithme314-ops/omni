@@ -24,23 +24,29 @@ There is no terminal, so dialogs resolve to "cancel": a tool that needs to ask t
 """
 from __future__ import annotations
 
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import queue
 import re
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import unquote, urlparse
 
 from .mcp import PROTOCOL_VERSION
 from .tools.base import ToolContext, ToolError
 
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "omni"
-EXPOSE = ("agent", "tools")
+EXPOSE = ("agent", "tools", "resources", "prompts", "logging")
+LOG_LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
 PREFIX = "omni_"
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR = -32700, -32600, -32601, -32602, -32603
+RESOURCE_NOT_FOUND = -32002
 
 AGENT_TOOL = {
     "name": "omni_agent",
@@ -121,22 +127,38 @@ def _result(text: str, is_error: bool = False) -> Dict[str, Any]:
 
 
 class _Call:
-    def __init__(self, rid: Any, name: str, args: Dict[str, Any]):
+    def __init__(self, rid: Any, name: str, args: Dict[str, Any], progress_token: Any = None):
         self.id, self.name, self.args = rid, name, args
+        self.progress_token = progress_token
         self.cancelled = threading.Event()
         self.signal: Any = None  # AbortSignal of a direct tool call
 
 
+def _expand_expose(expose: Sequence[str]) -> Tuple[str, ...]:
+    out: List[str] = []
+    for item in expose:
+        val = str(item).strip().lower()
+        if val == "all":
+            for e in EXPOSE:
+                if e not in out:
+                    out.append(e)
+        elif val and val not in out:
+            out.append(val)
+    return tuple(out) or ("agent",)
+
+
 class McpServer:
-    """One stdio connection. `run()` reads requests until EOF; tool calls go through a single worker thread."""
+    """One stdio or HTTP MCP server instance. Tool calls execute serially on a worker thread."""
 
     def __init__(self, opts: Any, stdin: Any, stdout: Any, expose: Sequence[str] = ("agent",),
-                 session_factory: Optional[Callable[[Any], Any]] = None):
+                 session_factory: Optional[Callable[[Any], Any]] = None,
+                 on_message: Optional[Callable[[Dict[str, Any]], None]] = None):
         self.opts = opts
-        self.expose = tuple(expose) or ("agent",)
+        self.expose = _expand_expose(expose)
         self.factory = session_factory or default_session_factory
-        self._in = getattr(stdin, "buffer", stdin)
-        self._out = getattr(stdout, "buffer", stdout)
+        self._in = getattr(stdin, "buffer", stdin) if stdin is not None else None
+        self._out = getattr(stdout, "buffer", stdout) if stdout is not None else None
+        self._on_message = on_message
         self._write_lock = threading.Lock()
         self._session_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -147,12 +169,40 @@ class McpServer:
         self._worker: Optional[threading.Thread] = None
         self._dead = False                       # stdout is gone: stop working for nobody
         self.initialized = False
+        self.log_level: str = "info"
+        self._custom_resources: Dict[str, Dict[str, Any]] = {}
+        self._custom_prompts: Dict[str, Dict[str, Any]] = {}
+
+    # ---------------------------------------------------------------------------------- registrations
+    def register_resource(self, uri: str, name: str, content: Any,
+                          description: str = "", mime_type: str = "text/plain") -> None:
+        self._custom_resources[uri] = {
+            "uri": uri, "name": name, "description": description, "mimeType": mime_type, "content": content
+        }
+
+    def register_prompt(self, name: str, description: str = "",
+                        arguments: Optional[List[Dict[str, Any]]] = None,
+                        handler: Optional[Callable[[Dict[str, Any]], str]] = None,
+                        template: str = "") -> None:
+        self._custom_prompts[name] = {
+            "name": name,
+            "description": description,
+            "arguments": list(arguments or []),
+            "handler": handler,
+            "template": template,
+        }
 
     # ---------------------------------------------------------------------------------- transport
     def _send(self, msg: Dict[str, Any]) -> None:
+        if self._on_message is not None:
+            try:
+                self._on_message(msg)
+            except Exception as e:
+                _log(f"on_message failed ({type(e).__name__}: {e})")
+            return
         line = json.dumps(msg, ensure_ascii=True, default=str) + "\n"  # ASCII: safe whatever the pipe's encoding
         with self._write_lock:
-            if self._dead:
+            if self._dead or self._out is None:
                 return
             try:
                 try:
@@ -165,6 +215,28 @@ class McpServer:
                 _log(f"cannot write to the client ({type(e).__name__}: {e}); stopping")
         if self._dead:
             self._abort_running()
+
+    def _notify(self, method: str, params: Dict[str, Any]) -> None:
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def emit_progress(self, token: Any, progress: float, total: Optional[float] = None, message: Optional[str] = None) -> None:
+        if token is None:
+            return
+        p: Dict[str, Any] = {"progressToken": token, "progress": progress}
+        if total is not None:
+            p["total"] = total
+        if message:
+            p["message"] = str(message)
+        self._notify("notifications/progress", p)
+
+    def send_log(self, level: str, data: Any, logger: str = "omni") -> None:
+        if "logging" not in self.expose:
+            return
+        if level not in LOG_LEVELS:
+            return
+        if LOG_LEVELS.index(level) < LOG_LEVELS.index(self.log_level):
+            return
+        self._notify("notifications/message", {"level": level, "logger": logger, "data": data})
 
     def _reply(self, rid: Any, result: Any) -> None:
         self._send({"jsonrpc": "2.0", "id": rid, "result": result})
@@ -189,7 +261,7 @@ class McpServer:
                         continue
                 else:
                     line = raw
-                line = line.lstrip("﻿").strip()
+                line = line.lstrip("\ufeff").strip()
                 if not line:
                     continue
                 try:
@@ -261,6 +333,30 @@ class McpServer:
                 self._reply(rid, {"tools": self.list_tools()})
             elif method == "tools/call":
                 self._tools_call(rid, params)
+            elif method == "resources/list" and "resources" in self.expose:
+                self._reply(rid, self.list_resources(params))
+            elif method == "resources/templates/list" and "resources" in self.expose:
+                self._reply(rid, {"resourceTemplates": self.list_resource_templates()})
+            elif method == "resources/read" and "resources" in self.expose:
+                res = self.read_resource(params)
+                if isinstance(res, tuple):
+                    self._error(rid, res[0], res[1])
+                else:
+                    self._reply(rid, res)
+            elif method == "prompts/list" and "prompts" in self.expose:
+                self._reply(rid, self.list_prompts(params))
+            elif method == "prompts/get" and "prompts" in self.expose:
+                res = self.get_prompt(params)
+                if isinstance(res, tuple):
+                    self._error(rid, res[0], res[1])
+                else:
+                    self._reply(rid, res)
+            elif method == "logging/setLevel" and "logging" in self.expose:
+                res = self.set_log_level(params)
+                if isinstance(res, tuple):
+                    self._error(rid, res[0], res[1])
+                else:
+                    self._reply(rid, res)
             else:
                 self._error(rid, METHOD_NOT_FOUND, f"Method not found: {method}")
         except Exception as e:
@@ -270,11 +366,206 @@ class McpServer:
     def _initialize(self, params: Dict[str, Any]) -> Dict[str, Any]:
         asked = params.get("protocolVersion")
         version = asked if asked in SUPPORTED_VERSIONS else PROTOCOL_VERSION
+        caps: Dict[str, Any] = {"tools": {}}
+        if "resources" in self.expose:
+            caps["resources"] = {}
+        if "prompts" in self.expose:
+            caps["prompts"] = {}
+        if "logging" in self.expose:
+            caps["logging"] = {}
         extra = " Its own tools are also available directly, prefixed omni_." if "tools" in self.expose else ""
-        return {"protocolVersion": version, "capabilities": {"tools": {}},
+        return {"protocolVersion": version, "capabilities": caps,
                 "serverInfo": {"name": SERVER_NAME, "title": "Omni", "version": _version()},
                 "instructions": "Omni is a coding agent. omni_agent runs a task in its project folder and returns the "
                                 "answer; the conversation continues between calls." + extra}
+
+    # ---------------------------------------------------------------------------------- resources & prompts
+    def list_resources(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        s = self.get_session()
+        items: List[Dict[str, Any]] = []
+        for uri, meta in sorted(self._custom_resources.items()):
+            items.append({
+                "uri": uri,
+                "name": meta["name"],
+                "description": meta["description"],
+                "mimeType": meta["mimeType"],
+            })
+        items.append({
+            "uri": "omni://session/status",
+            "name": "session-status",
+            "description": "Current Omni session status as JSON",
+            "mimeType": "application/json",
+        })
+        for sk in getattr(s, "skills", None) or []:
+            items.append({
+                "uri": f"omni://skill/{sk.name}",
+                "name": sk.name,
+                "description": str(getattr(sk, "description", "") or sk.name),
+                "mimeType": "text/markdown",
+            })
+        agent_dir = getattr(s, "agent_dir", None)
+        if agent_dir:
+            mem_dir = Path(agent_dir) / "memories"
+            if mem_dir.is_dir():
+                for mf in sorted(mem_dir.glob("*.md")):
+                    items.append({
+                        "uri": f"omni://memory/{mf.name}",
+                        "name": mf.name,
+                        "description": f"Memory file {mf.name}",
+                        "mimeType": "text/markdown",
+                    })
+        cwd = getattr(s, "cwd", None)
+        if cwd:
+            for doc in ("AGENTS.md", "README.md"):
+                dp = Path(cwd) / doc
+                if dp.is_file():
+                    items.append({
+                        "uri": dp.as_uri(),
+                        "name": doc,
+                        "description": f"Project {doc}",
+                        "mimeType": "text/markdown",
+                    })
+        return {"resources": items}
+
+    def list_resource_templates(self) -> List[Dict[str, Any]]:
+        return [
+            {"uriTemplate": "omni://skill/{name}", "name": "skill", "description": "Skill instructions markdown", "mimeType": "text/markdown"},
+            {"uriTemplate": "omni://memory/{name}", "name": "memory", "description": "Agent core memory file", "mimeType": "text/markdown"},
+        ]
+
+    def read_resource(self, params: Dict[str, Any]) -> Any:
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            return (INVALID_PARAMS, "Invalid params: `uri` is required")
+        uri = uri.strip()
+        if uri in self._custom_resources:
+            meta = self._custom_resources[uri]
+            raw = meta["content"]() if callable(meta["content"]) else meta["content"]
+            return {"contents": [{"uri": uri, "mimeType": meta["mimeType"], "text": str(raw)}]}
+
+        s = self.get_session()
+        if uri == "omni://session/status":
+            return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(self.status(), indent=2, default=str)}]}
+
+        if uri.startswith("omni://skill/"):
+            sname = uri[len("omni://skill/"):].strip("/")
+            sk = next((k for k in (getattr(s, "skills", None) or []) if k.name == sname), None)
+            if sk is None:
+                return (RESOURCE_NOT_FOUND, f"Resource not found: {uri}")
+            try:
+                text = Path(sk.file_path).read_text(encoding="utf-8", errors="replace")
+            except OSError as e:
+                return (RESOURCE_NOT_FOUND, f"Cannot read skill resource {uri}: {e}")
+            return {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}
+
+        if uri.startswith("omni://memory/"):
+            fname = os.path.basename(uri[len("omni://memory/"):].strip("/"))
+            agent_dir = getattr(s, "agent_dir", None)
+            if not agent_dir or not fname:
+                return (RESOURCE_NOT_FOUND, f"Resource not found: {uri}")
+            mf = (Path(agent_dir) / "memories" / fname).resolve()
+            mem_root = (Path(agent_dir) / "memories").resolve()
+            if not str(mf).startswith(str(mem_root)) or not mf.is_file():
+                return (RESOURCE_NOT_FOUND, f"Resource not found: {uri}")
+            return {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": mf.read_text(encoding="utf-8", errors="replace")}]}
+
+        parsed = urlparse(uri)
+        if parsed.scheme == "file":
+            path = unquote(parsed.path)
+            if len(path) >= 3 and path[0] == "/" and path[2] == ":":
+                path = path[1:]
+            p = Path(path).resolve()
+            allowed_roots = [Path(r).resolve() for r in (getattr(s, "cwd", None), getattr(s, "agent_dir", None)) if r]
+            if not any(str(p).startswith(str(r)) for r in allowed_roots) or not p.is_file():
+                return (RESOURCE_NOT_FOUND, f"Resource not found: {uri}")
+            return {"contents": [{"uri": uri, "mimeType": "text/plain", "text": p.read_text(encoding="utf-8", errors="replace")}]}
+
+        return (RESOURCE_NOT_FOUND, f"Resource not found: {uri}")
+
+    def list_prompts(self, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        s = self.get_session()
+        prompts: List[Dict[str, Any]] = []
+        seen = set()
+        for name, meta in sorted(self._custom_prompts.items()):
+            seen.add(name)
+            prompts.append({
+                "name": name,
+                "description": meta["description"],
+                "arguments": meta["arguments"],
+            })
+        for tpl in getattr(s, "templates", None) or []:
+            if tpl.name in seen:
+                continue
+            seen.add(tpl.name)
+            prompts.append({
+                "name": tpl.name,
+                "description": str(getattr(tpl, "description", "") or tpl.name),
+                "arguments": [{"name": "arguments", "description": "Arguments passed to template", "required": False}],
+            })
+        for sk in getattr(s, "skills", None) or []:
+            pname = f"skill:{sk.name}"
+            if pname in seen:
+                continue
+            seen.add(pname)
+            prompts.append({
+                "name": pname,
+                "description": str(getattr(sk, "description", "") or sk.name),
+                "arguments": [{"name": "arguments", "description": "Task arguments for skill", "required": False}],
+            })
+        return {"prompts": prompts}
+
+    def get_prompt(self, params: Dict[str, Any]) -> Any:
+        name = params.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return (INVALID_PARAMS, "Invalid params: `name` is required")
+        name = name.strip()
+        args = params.get("arguments")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            return (INVALID_PARAMS, "Invalid params: `arguments` must be an object")
+
+        if name in self._custom_prompts:
+            meta = self._custom_prompts[name]
+            if callable(meta.get("handler")):
+                text = str(meta["handler"](args))
+            else:
+                text = str(meta.get("template") or "")
+                for k, v in args.items():
+                    text = text.replace(f"{{{{{k}}}}}", str(v))
+            return {
+                "description": meta.get("description") or name,
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+
+        s = self.get_session()
+        arg_str = str(args.get("arguments") or " ".join(f"{k}={v}" for k, v in args.items()))
+        from .resources import expand_skill_command, expand_template
+        tpl = next((t for t in (getattr(s, "templates", None) or []) if t.name == name), None)
+        if tpl is not None:
+            text = expand_template(tpl, arg_str)
+            return {
+                "description": str(getattr(tpl, "description", "") or tpl.name),
+                "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+            }
+        if name.startswith("skill:"):
+            sname = name[len("skill:"):]
+            sk = next((k for k in (getattr(s, "skills", None) or []) if k.name == sname), None)
+            if sk is not None:
+                raw_cmd = f"/skill:{sk.name} {arg_str}".strip()
+                text = expand_skill_command(raw_cmd, [sk])
+                return {
+                    "description": str(getattr(sk, "description", "") or sk.name),
+                    "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+                }
+        return (INVALID_PARAMS, f"Unknown prompt: {name}")
+
+    def set_log_level(self, params: Dict[str, Any]) -> Any:
+        level = params.get("level")
+        if not isinstance(level, str) or level.lower() not in LOG_LEVELS:
+            return (INVALID_PARAMS, f"Invalid params: `level` must be one of {', '.join(LOG_LEVELS)}")
+        self.log_level = level.lower()
+        return {}
 
     # ---------------------------------------------------------------------------------- session
     def get_session(self) -> Any:
@@ -336,10 +627,14 @@ class McpServer:
         if not fixed and not ("tools" in self.expose and name.startswith(PREFIX)):
             self._error(rid, INVALID_PARAMS, f"Unknown tool: {name}")
             return
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        progress_token = meta.get("progressToken")
         if name == STATUS_TOOL["name"] and fixed and self.session is not None:
+            if progress_token is not None:
+                self.emit_progress(progress_token, 1, 1, "omni_status")
             self._reply(rid, _result(json.dumps(self.status(), indent=1, default=str)))  # answers during a running turn
             return
-        call = _Call(rid, name, args)
+        call = _Call(rid, name, args, progress_token=progress_token)
         with self._state_lock:
             self._calls[rid] = call
             if self._worker is None:
@@ -357,7 +652,11 @@ class McpServer:
             answer: Tuple[str, Any] = ("result", _result("", True))
             try:
                 if not call.cancelled.is_set() and not self._dead:
+                    if call.progress_token is not None:
+                        self.emit_progress(call.progress_token, 0, 100, f"Starting {call.name}")
                     answer = self._execute(call)
+                    if call.progress_token is not None and not call.cancelled.is_set():
+                        self.emit_progress(call.progress_token, 100, 100, f"Finished {call.name}")
             except Exception as e:  # never let one call take the worker down
                 _log(f"{call.name}: {type(e).__name__}: {e}")
                 answer = ("result", _result(f"{type(e).__name__}: {e}", True))
@@ -396,14 +695,19 @@ class McpServer:
         before = {e.get("id") for e in s.sessions.get_branch()}
         errors: List[str] = []
         outcome: List[str] = []
+        step = [10]
 
         def on_event(ev: Dict[str, Any]) -> None:
-            if ev.get("type") == "error":
+            t = ev.get("type")
+            if t == "error":
                 errors.append(str(ev.get("message")))
-            elif ev.get("type") == "agent_end":
+            elif t == "agent_end":
                 outcome.append(str(ev.get("outcome")))
-            elif ev.get("type") == "notice" and ev.get("level") in ("warning", "error"):
+            elif t == "notice" and ev.get("level") in ("warning", "error"):
                 errors.append(str(ev.get("message")))
+            if call.progress_token is not None and t in ("tool_execution_start", "tool_execution_end", "message_end"):
+                step[0] = min(90, step[0] + 15)
+                self.emit_progress(call.progress_token, step[0], 100, str(ev.get("toolName") or t))
             if call.cancelled.is_set():  # cancelled before the turn had a signal to abort
                 s.abort()
 
@@ -454,7 +758,18 @@ class McpServer:
             if call.cancelled.is_set():
                 call.signal.abort()
             ctx = ToolContext(cwd=s.cwd, signal=call.signal, model=s.model, session=s)
-            result = tool.execute(f"mcp_{call.id}", args, call.signal, None, ctx)
+
+            def on_update(upd: Any) -> None:
+                if call.progress_token is None:
+                    return
+                txt = ""
+                if isinstance(upd, dict):
+                    txt = "".join(b.get("text", "") for b in upd.get("content") or [] if isinstance(b, dict))
+                elif isinstance(upd, str):
+                    txt = upd
+                self.emit_progress(call.progress_token, 50, 100, txt[:200] or tool.name)
+
+            result = tool.execute(f"mcp_{call.id}", args, call.signal, on_update if call.progress_token is not None else None, ctx)
             if not isinstance(result, dict):
                 result = {"content": [{"type": "text", "text": "" if result is None else str(result)}]}
             try:
@@ -499,6 +814,305 @@ class McpServer:
             _log(f"abort: {type(e).__name__}: {e}")
 
 
+def _drain_http_body(handler: BaseHTTPRequestHandler, limit: int = 4 * 1024 * 1024) -> Tuple[bytes, bool]:
+    """Read and drain full POST/request body before any early 4xx/5xx write (prevents Windows RST)."""
+    te = (handler.headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        buf = bytearray()
+        too_large = False
+        while True:
+            size_line = handler.rfile.readline(4096)
+            if not size_line:
+                break
+            try:
+                size = int(size_line.strip().split(b";", 1)[0], 16)
+            except ValueError:
+                break
+            if size == 0:
+                # consume trailing headers up to empty line
+                while True:
+                    trl = handler.rfile.readline(4096)
+                    if not trl or trl in (b"\r\n", b"\n"):
+                        break
+                break
+            rem = size
+            while rem > 0:
+                piece = handler.rfile.read(min(65536, rem))
+                if not piece:
+                    break
+                rem -= len(piece)
+                if len(buf) < limit:
+                    buf.extend(piece[:max(0, limit - len(buf))])
+                else:
+                    too_large = True
+            handler.rfile.readline(4096)  # consume CRLF after chunk
+        return bytes(buf), too_large
+
+    raw_len = handler.headers.get("Content-Length")
+    if not raw_len:
+        return b"", False
+    try:
+        total = max(0, int(raw_len))
+    except ValueError:
+        return b"", False
+    too_large = total > limit
+    buf = bytearray()
+    rem = total
+    while rem > 0:
+        piece = handler.rfile.read(min(65536, rem))
+        if not piece:
+            break
+        rem -= len(piece)
+        if len(buf) < limit:
+            buf.extend(piece[:max(0, limit - len(buf))])
+    return bytes(buf), too_large
+
+
+class StreamableHttpMcpServer:
+    """MCP Streamable HTTP transport wrapping `McpServer` over stdlib `ThreadingHTTPServer`."""
+
+    def __init__(
+        self,
+        opts: Any,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        expose: Sequence[str] = EXPOSE,
+        session_factory: Optional[Callable[[Any], Any]] = None,
+        endpoint: str = "/mcp",
+    ):
+        self.host = host
+        self.port = int(port)
+        self.endpoint = endpoint if endpoint.startswith("/") else "/" + endpoint
+        self.session_id = uuid.uuid4().hex
+        self._lock = threading.Lock()
+        self._waiters: Dict[Any, Tuple[threading.Event, List[Dict[str, Any]]]] = {}
+        self._active_token_waiter: Optional[Tuple[Any, List[Dict[str, Any]]]] = None
+        self.mcp = McpServer(
+            opts,
+            stdin=None,
+            stdout=None,
+            expose=expose,
+            session_factory=session_factory,
+            on_message=self._on_mcp_message,
+        )
+        self._httpd = self._build_httpd()
+        self.server_address = self._httpd.server_address
+
+    def _on_mcp_message(self, msg: Dict[str, Any]) -> None:
+        with self._lock:
+            if "id" in msg and msg["id"] is not None:
+                entry = self._waiters.get(msg["id"])
+                if entry is not None:
+                    ev, bucket = entry
+                    bucket.append(msg)
+                    ev.set()
+            elif msg.get("method") == "notifications/progress":
+                tok = ((msg.get("params") or {}).get("progressToken"))
+                if self._active_token_waiter is not None and self._active_token_waiter[0] == tok:
+                    self._active_token_waiter[1].append(msg)
+
+    def _dispatch_sync(self, msg: Any, timeout: float = 300.0) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Dispatch single JSON-RPC message or batch synchronously and collect notifications + responses."""
+        msgs = msg if isinstance(msg, list) else [msg]
+        events: List[Tuple[Any, threading.Event, List[Dict[str, Any]]]] = []
+        notes: List[Dict[str, Any]] = []
+        tokens = [
+            ((m.get("params") or {}).get("_meta") or {}).get("progressToken")
+            for m in msgs if isinstance(m, dict) and isinstance(m.get("params"), dict)
+        ]
+        prog_tok = next((t for t in tokens if t is not None), None)
+        with self._lock:
+            if prog_tok is not None:
+                self._active_token_waiter = (prog_tok, notes)
+            for m in msgs:
+                if isinstance(m, dict) and m.get("id") is not None and m.get("method") is not None:
+                    ev = threading.Event()
+                    bucket: List[Dict[str, Any]] = []
+                    self._waiters[m["id"]] = (ev, bucket)
+                    events.append((m["id"], ev, bucket))
+
+        try:
+            for m in msgs:
+                self.mcp._dispatch(m)
+            responses: List[Dict[str, Any]] = []
+            for rid, ev, bucket in events:
+                ev.wait(timeout)
+                with self._lock:
+                    self._waiters.pop(rid, None)
+                responses.extend(bucket)
+            return responses, list(notes)
+        finally:
+            with self._lock:
+                for rid, _ev, _b in events:
+                    self._waiters.pop(rid, None)
+                self._active_token_waiter = None
+
+    def _build_httpd(self) -> ThreadingHTTPServer:
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+            def _send_json(self, status: int, obj: Any, extra_headers: Optional[Dict[str, str]] = None) -> None:
+                body = json.dumps(obj, ensure_ascii=True, default=str).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                _drain_http_body(self)
+                path = urlparse(self.path).path
+                if path not in (parent.endpoint, "/"):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                    return
+                accept = (self.headers.get("Accept") or "").lower()
+                if "text/event-stream" in accept:
+                    ready = f"event: endpoint\ndata: {parent.endpoint}\n\n".encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Mcp-Session-Id", parent.session_id)
+                    self.send_header("Content-Length", str(len(ready)))
+                    self.end_headers()
+                    self.wfile.write(ready)
+                    return
+                self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed; POST JSON-RPC or Accept: text/event-stream"})
+
+            def do_DELETE(self) -> None:
+                _drain_http_body(self)
+                path = urlparse(self.path).path
+                if path not in (parent.endpoint, "/"):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                    return
+                self._send_json(HTTPStatus.OK, {"closed": True, "sessionId": parent.session_id})
+
+            def do_PUT(self) -> None:
+                _drain_http_body(self)
+                self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"})
+
+            def do_PATCH(self) -> None:
+                _drain_http_body(self)
+                self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "Method not allowed"})
+
+            def do_POST(self) -> None:
+                raw, too_large = _drain_http_body(self)
+                path = urlparse(self.path).path
+                if path not in (parent.endpoint, "/"):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                    return
+                if too_large:
+                    self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request body too large"})
+                    return
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if "application/json" not in ctype:
+                    self._send_json(
+                        HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": INVALID_REQUEST, "message": "Content-Type must be application/json"}},
+                    )
+                    return
+                sid_hdr = self.headers.get("Mcp-Session-Id")
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": PARSE_ERROR, "message": f"Parse error: {exc}"}},
+                    )
+                    return
+
+                is_init = (isinstance(payload, dict) and payload.get("method") == "initialize")
+                if sid_hdr and not is_init and sid_hdr != parent.session_id:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown Mcp-Session-Id: {sid_hdr}"})
+                    return
+
+                is_batch = isinstance(payload, list)
+                if is_batch and not payload:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"jsonrpc": "2.0", "id": None, "error": {"code": INVALID_REQUEST, "message": "Invalid request: empty batch"}},
+                    )
+                    return
+
+                has_any_id = any(
+                    isinstance(m, dict) and m.get("id") is not None and m.get("method") is not None
+                    for m in (payload if is_batch else [payload])
+                )
+                if not has_any_id:
+                    parent._dispatch_sync(payload)
+                    self.send_response(HTTPStatus.ACCEPTED)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Mcp-Session-Id", parent.session_id)
+                    self.end_headers()
+                    return
+
+                responses, notes = parent._dispatch_sync(payload)
+                accept = (self.headers.get("Accept") or "").lower()
+                want_sse = "text/event-stream" in accept and "application/json" not in accept
+                if want_sse:
+                    frames = []
+                    for item in notes + responses:
+                        frames.append(f"event: message\ndata: {json.dumps(item, ensure_ascii=True, default=str)}\n\n")
+                    blob = "".join(frames).encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Mcp-Session-Id", parent.session_id)
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
+                    return
+
+                out_obj: Any = responses if is_batch else (responses[0] if responses else {"jsonrpc": "2.0", "id": None, "result": {}})
+                self._send_json(HTTPStatus.OK, out_obj, extra_headers={"Mcp-Session-Id": parent.session_id})
+
+        ThreadingHTTPServer.allow_reuse_address = True
+        return ThreadingHTTPServer((self.host, self.port), _Handler)
+
+    def serve_forever(self) -> int:
+        try:
+            self._httpd.serve_forever(poll_interval=0.1)
+        finally:
+            self.close()
+        return 0
+
+    def close(self) -> None:
+        try:
+            self._httpd.shutdown()
+        except Exception:
+            pass
+        try:
+            self._httpd.server_close()
+        except Exception:
+            pass
+        self.mcp._close()
+
+
+def serve_http(
+    opts: Any,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    expose: Sequence[str] = EXPOSE,
+    session_factory: Optional[Callable[[Any], Any]] = None,
+) -> int:
+    """Serve MCP over Streamable HTTP until interrupted."""
+    srv = StreamableHttpMcpServer(opts, host=host, port=port, expose=expose, session_factory=session_factory)
+    sys.stderr.write(f"[omni mcp] Streamable HTTP listening on http://{srv.server_address[0]}:{srv.server_address[1]}{srv.endpoint}\n")
+    sys.stderr.flush()
+    try:
+        return srv.serve_forever()
+    except KeyboardInterrupt:
+        srv.close()
+        return 0
+
+
 def serve(opts: Any, stdin: Any = None, stdout: Any = None, expose: Sequence[str] = ("agent",),
           session_factory: Optional[Callable[[Any], Any]] = None) -> int:
     """Serve MCP on stdin/stdout until EOF. While it runs, `sys.stdout` points at stderr, so a stray `print` from
@@ -523,10 +1137,10 @@ def print_config(out: Any = None) -> None:
     (out or sys.stdout).write(json.dumps(config_snippet(), indent=2) + "\n")
 
 
-USAGE = ("usage: omni mcp serve [--expose agent,tools] [--profile NAME] [--model PATTERN] [--cwd DIR]\n"
+USAGE = ("usage: omni mcp serve [--expose agent,tools,resources,prompts,logging|all] [--profile NAME] [--model PATTERN] [--cwd DIR] [--http [--host HOST] [--port PORT]]\n"
          "       omni mcp serve --print-config\n"
-         "  Runs Omni as an MCP server on stdin/stdout. --expose agent (default) offers omni_agent and omni_status;\n"
-         "  adding tools also offers the session's own tools as omni_<name>.")
+         "  Runs Omni as an MCP server on stdin/stdout (or Streamable HTTP with --http). --expose agent (default) offers omni_agent and omni_status;\n"
+         "  adding tools, resources, prompts, logging (or all) exposes the corresponding MCP capabilities.")
 
 
 def cli(argv: List[str], make_opts: Callable[[Optional[str], Optional[str], str], Any],
@@ -535,6 +1149,7 @@ def cli(argv: List[str], make_opts: Callable[[Optional[str], Optional[str], str]
     `make_opts(profile, model, cwd)` builds the SessionOptions; profile and model are None when not given."""
     args = list(argv[1:] if argv[:1] == ["serve"] else argv)
     expose, profile, model, cwd, show = "agent", None, None, None, False
+    use_http, host, port = False, "127.0.0.1", 8080
     i = 0
     while i < len(args):
         a = args[i]
@@ -546,7 +1161,11 @@ def cli(argv: List[str], make_opts: Callable[[Optional[str], Optional[str], str]
             show = True
             i += 1
             continue
-        if key in ("--expose", "--profile", "--model", "--cwd"):
+        if a == "--http":
+            use_http = True
+            i += 1
+            continue
+        if key in ("--expose", "--profile", "--model", "--cwd", "--host", "--port"):
             if not eq:
                 if i + 1 >= len(args):
                     sys.stderr.write(f"omni mcp serve: {key} needs a value\n{USAGE}\n")
@@ -560,22 +1179,34 @@ def cli(argv: List[str], make_opts: Callable[[Optional[str], Optional[str], str]
                 profile = val
             elif key == "--model":
                 model = val
-            else:
+            elif key == "--cwd":
                 cwd = val
+            elif key == "--host":
+                host = val
+            else:
+                try:
+                    port = int(val)
+                except ValueError:
+                    sys.stderr.write(f"omni mcp serve: --port must be an integer, not '{val}'\n")
+                    return 2
             continue
         sys.stderr.write(f"omni mcp serve: unknown argument {a}\n{USAGE}\n")
         return 2
     if show:
         print_config(stdout)
         return 0
-    modes = tuple(dict.fromkeys(m.strip().lower() for m in expose.split(",") if m.strip()))
-    bad = [m for m in modes if m not in EXPOSE]
-    if bad or not modes:
-        sys.stderr.write(f"omni mcp serve: --expose takes agent and/or tools, not '{expose}'\n")
+    raw_modes = [m.strip().lower() for m in expose.split(",") if m.strip()]
+    allowed = EXPOSE + ("all",)
+    bad = [m for m in raw_modes if m not in allowed]
+    if bad or not raw_modes:
+        sys.stderr.write(f"omni mcp serve: --expose takes {', '.join(allowed)}, not '{expose}'\n")
         return 2
+    modes = _expand_expose(raw_modes)
     cwd = os.path.abspath(os.path.expanduser(cwd)) if cwd else os.getcwd()
     if not os.path.isdir(cwd):
         sys.stderr.write(f"omni mcp serve: --cwd {cwd} is not a folder\n")
         return 2
     opts = make_opts(profile, model, cwd)
+    if use_http:
+        return serve_http(opts, host=host, port=port, expose=modes, session_factory=session_factory)
     return serve(opts, stdin=stdin, stdout=stdout, expose=modes, session_factory=session_factory)

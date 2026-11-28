@@ -27,7 +27,19 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import Capability
 
-EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "Stop")
+EVENTS = (
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "UserPromptSubmit",
+    "SessionStart",
+    "SessionEnd",
+    "Stop",
+    "SubagentStop",
+    "PreCompact",
+    "Notification",
+    "PermissionRequest",
+)
 CLAUDE_NAMES = {"bash": "Bash", "read": "Read", "edit": "Edit", "write": "Write", "grep": "Grep", "find": "Glob", "ls": "LS",
                 "fetch": "WebFetch", "web_search": "WebSearch", "task": "Task", "todo": "TodoWrite"}
 DEFAULT_TIMEOUT = 60
@@ -141,23 +153,50 @@ def _gate(session: Any, tool_name: str, args: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def run_permission_request_hooks(session: Any, tool_name: str, args: Dict[str, Any]) -> Optional[str]:
+    cfg = _state(session)["cfg"]
+    payload = _payload(session, "PermissionRequest", tool_name=CLAUDE_NAMES.get(tool_name, tool_name), tool_input=_tool_input(args))
+    for cmd, timeout in _commands(cfg, "PermissionRequest", tool_name):
+        blocked, text = _decision(*run_hook(session, cmd, timeout, payload))
+        if blocked:
+            return f"Blocked by PermissionRequest hook: {text}"
+    return None
+
+
 def _after_tool(session: Any, tool_name: str, args: Dict[str, Any], result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     cfg = _state(session)["cfg"]
-    cmds = _commands(cfg, "PostToolUse", tool_name)
+    is_err = bool(result.get("isError"))
+    event_name = "PostToolUseFailure" if is_err else "PostToolUse"
+    cmds = _commands(cfg, event_name, tool_name)
     if not cmds:
         return None
     text = "".join(b.get("text", "") for b in result.get("content") or [] if b.get("type") == "text")
-    payload = _payload(session, "PostToolUse", tool_name=CLAUDE_NAMES.get(tool_name, tool_name), tool_input=_tool_input(args),
-                       tool_response={"output": text, "is_error": bool(result.get("isError"))})
+    payload = _payload(session, event_name, tool_name=CLAUDE_NAMES.get(tool_name, tool_name), tool_input=_tool_input(args),
+                       tool_response={"output": text, "is_error": is_err})
     notes = []
     for cmd, timeout in cmds:
         blocked, msg = _decision(*run_hook(session, cmd, timeout, payload))
-        if blocked and msg:
-            notes.append(msg)
+        if msg and (blocked or not is_err or event_name == "PostToolUseFailure"):
+            if blocked or event_name == "PostToolUseFailure":
+                notes.append(msg)
     if not notes:
         return None
-    feedback = "\n\n[PostToolUse hook feedback]\n" + "\n".join(notes)
+    feedback = f"\n\n[{event_name} hook feedback]\n" + "\n".join(notes)
     return {**result, "content": list(result.get("content") or []) + [{"type": "text", "text": feedback}]}
+
+
+def _on_compact(session: Any, preparation: Dict[str, Any], custom_instructions: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    cfg = _state(session)["cfg"]
+    cmds = _commands(cfg, "PreCompact")
+    if not cmds:
+        return None
+    payload = _payload(session, "PreCompact", trigger="manual" if custom_instructions else "auto",
+                       custom_instructions=custom_instructions or "")
+    for cmd, timeout in cmds:
+        blocked, _msg = _decision(*run_hook(session, cmd, timeout, payload))
+        if blocked:
+            return {"cancel": True}
+    return None
 
 
 def _on_prompt(session: Any, text: str) -> Any:
@@ -183,18 +222,32 @@ def _prompt(session: Any) -> str:
             out.append(_decision(code, stdout, "")[1] or stdout)
 
     def on_event(ev: Dict[str, Any]) -> None:
-        if ev.get("type") == "agent_end":
+        et = ev.get("type")
+        if et == "agent_end":
             for cmd, timeout in _commands(st["cfg"], "Stop"):
                 run_hook(session, cmd, timeout, _payload(session, "Stop", stop_hook_active=False))
-    if st["cfg"].get("Stop"):
+        elif et == "subagent_end":
+            for cmd, timeout in _commands(st["cfg"], "SubagentStop"):
+                run_hook(session, cmd, timeout, _payload(session, "SubagentStop", agent=ev.get("agent")))
+        elif et == "notice":
+            for cmd, timeout in _commands(st["cfg"], "Notification"):
+                run_hook(session, cmd, timeout, _payload(session, "Notification", message=ev.get("message", ""), level=ev.get("level", "info")))
+
+    if any(st["cfg"].get(k) for k in ("Stop", "SubagentStop", "Notification")):
         st["unsub"] = session.subscribe(on_event)
     return "\n\n".join(out)[:4000]
 
 
 def _unload(session: Any) -> None:
     st = getattr(session, "_shell_hooks", None)
-    if st and st.get("unsub"):
-        st["unsub"]()
+    if st:
+        for cmd, timeout in _commands(st["cfg"], "SessionEnd"):
+            try:
+                run_hook(session, cmd, timeout, _payload(session, "SessionEnd", reason="shutdown"))
+            except Exception:
+                pass
+        if st.get("unsub"):
+            st["unsub"]()
     session._shell_hooks = None
 
 
@@ -202,7 +255,7 @@ def summary(session: Any) -> Dict[str, int]:
     return {event: len(_commands(_state(session)["cfg"], event)) for event in EVENTS}
 
 
-CAPABILITIES = [Capability("hooks", "Shell hooks", "Run your own commands before/after tools and on each prompt; they "
-                           "can block or add context (Claude Code hooks format).", "Claude Code hooks, Hermes shell hooks",
-                           prompt=_prompt, gate=_gate, after_tool=_after_tool, on_prompt=_on_prompt, unload=_unload,
-                           group="host")]
+CAPABILITIES = [Capability("hooks", "Shell hooks", "Run your own commands before/after tools, compact, subagent, session & prompt; they "
+                           "can block or add context (Claude Code 11-event hooks format).", "Claude Code hooks, Hermes shell hooks",
+                           prompt=_prompt, gate=_gate, after_tool=_after_tool, on_prompt=_on_prompt,
+                           on_compact=_on_compact, unload=_unload, group="host")]

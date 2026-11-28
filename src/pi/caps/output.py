@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,7 +31,7 @@ MIN_RUN = 4          # collapse runs of at least this many similar lines
 MIN_SAVING = 200     # leave short outputs alone
 
 
-def compact(text: str) -> str:
+def _normalize_lines(text: str) -> List[str]:
     text = _ANSI.sub("", text)
     lines: List[str] = []
     for raw in text.split("\n"):
@@ -38,6 +39,11 @@ def compact(text: str) -> str:
             parts = [p for p in raw.split("\r") if p.strip()]
             raw = parts[-1] if parts else ""
         lines.append(raw.rstrip())
+    return lines
+
+
+def compact(text: str) -> str:
+    lines = _normalize_lines(text)
     out: List[str] = []
     i, n = 0, len(lines)
     while i < n:
@@ -64,23 +70,302 @@ def compact(text: str) -> str:
     return "\n".join(out).strip("\n")
 
 
+# ------------------------------------------------------------------------------------------- tokenjuice reducers
+_PYTEST_PASS_RE = re.compile(r"(?:\s+PASSED\b|^\.{5,}$|\[\s*\d+%\]$)")
+_PYTEST_KEEP_RE = re.compile(
+    r"^(?:={3,}|FAILED\b|ERROR\b|E\s+|_+\s+.*\s+_+$|short test summary|Collecting|collected\s+\d+|"
+    r".*\b(?:FAILED|ERROR|XFAIL|AssertionError|Traceback|SyntaxError|ImportError|ModuleNotFoundError)\b)",
+    re.I,
+)
+_GIT_PROGRESS_RE = re.compile(
+    r"^(?:remote:\s*)?(?:Counting objects|Compressing objects|Receiving objects|Resolving deltas|Updating files|Unpacking objects):\s*\d+%",
+    re.I,
+)
+_GIT_HINT_RE = re.compile(r'^\s*\(use "git [^"]+" to .*\)\s*$')
+_GIT_KEEP_RE = re.compile(
+    r"^(?:fatal:|error:|warning:|CONFLICT\b|Auto-merging\b|On branch\b|Your branch\b|HEAD detached|"
+    r"Changes to be committed:|Changes not staged for commit:|Untracked files:|"
+    r"diff --git\b|index [0-9a-f]+\.\.[0-9a-f]+|---\s|\+\+\+\s|@@\s|"
+    r"\s*(?:modified|new file|deleted|renamed|copied|both modified|unmerged):|\s*[MADRCU?]{1,2}\s+|"
+    r".*\s->\s.*|!\s*\[rejected\]|Fast-forward|Already up to date)",
+    re.I,
+)
+_NPM_NOISE_RE = re.compile(
+    r"^(?:npm\s+(?:http|timing|verb|sill)\b|.*idealTree|.*reify:|Progress:\s|Packages:\s+[+-]|"
+    r"Downloading\s|Fetching\s|Resolving\s|Extracting\s|[|/\-\\]\s*$)",
+    re.I,
+)
+_NPM_KEEP_RE = re.compile(
+    r"(?:\bERR!\b|\bELIFECYCLE\b|\bERROR\b|\bFAIL(?:ED)?\b|\bWARN\b|added\s+\d+\s+package|"
+    r"removed\s+\d+\s+package|changed\s+\d+\s+package|up to date|audited\s+\d+|vulnerabilit|Done in\s)",
+    re.I,
+)
+_CARGO_NOISE_RE = re.compile(
+    r"^\s*(?:Compiling|Checking|Downloading|Downloaded|Fresh|Locking|Updating|Blocking waiting for file lock)\s+\S+",
+)
+_CARGO_PASS_RE = re.compile(r"^test\s+\S+.*\s\.\.\.\s+ok\s*$")
+_CARGO_KEEP_RE = re.compile(
+    r"^(?:error(?:\[[^\]]+\])?:|warning:|test\s+\S+.*\s\.\.\.\s+FAILED|failures:|test result:|"
+    r"Finished\b|Running\b|\s*-->\s|\s*\d*\s*\||thread '.*' panicked at)",
+    re.I,
+)
+_DOCKER_NOISE_RE = re.compile(
+    r"^(?:#\d+\s+(?:\[\d+/\d+\]|sha256:|DONE\b|CACHED\b|transferring\b|load build|resolve image|exporting layers)|"
+    r"\s*--->\s*(?:Using cache|[0-9a-f]{8,})|"
+    r"[0-9a-f]{6,16}:\s*(?:Pulling fs layer|Waiting|Downloading|Verifying Checksum|Download complete|Extracting|Pull complete|Already exists))",
+    re.I,
+)
+_DOCKER_KEEP_RE = re.compile(
+    r"(?:\bERROR\b|failed to solve|exit code|Successfully\s+(?:built|tagged)|naming to\b|writing image\b|"
+    r"^Step\s+\d+/\d+\s*:|^CONTAINER ID\b)",
+    re.I,
+)
+
+
+def _detect_reducer(command: str) -> Optional[str]:
+    if not command or not command.strip():
+        return None
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:
+        tokens = command.split()
+    skip = {"sudo", "env", "command", "nohup", "time", "nice"}
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("&&", "||", ";", "|"):
+            i += 1
+            continue
+        if "=" in tok and not tok.startswith(("-", "/")) and not tok.split("=", 1)[0].isdigit():
+            i += 1
+            continue
+        base = Path(tok.strip("\"'")).name.lower()
+        if base.endswith(".exe"):
+            base = base[:-4]
+        if base in skip:
+            i += 1
+            continue
+        if base in ("python", "python3", "py") and i + 2 < len(tokens) and tokens[i + 1] == "-m":
+            mod = tokens[i + 2].lower()
+            if mod == "pytest":
+                return "pytest"
+        if base in ("pytest", "py.test"):
+            return "pytest"
+        if base == "git":
+            return "git"
+        if base in ("npm", "pnpm"):
+            return base
+        if base == "cargo":
+            return "cargo"
+        if base == "docker":
+            return "docker"
+        # advance to next chained command if any
+        while i < len(tokens) and tokens[i] not in ("&&", "||", ";", "|"):
+            i += 1
+        i += 1
+    return None
+
+
+def _reduce_pytest(lines: List[str]) -> str:
+    out: List[str] = []
+    in_failure_block = False
+    passed_count = 0
+    for line in lines:
+        s = line.strip()
+        if re.match(r"^={3,}\s*(?:FAILURES|ERRORS|short test summary info)\b", s, re.I):
+            if passed_count:
+                out.append(f"[pytest: {passed_count} passing test line(s) collapsed]")
+                passed_count = 0
+            in_failure_block = True
+            out.append(line)
+            continue
+        if in_failure_block and re.match(r"^={3,}\s*.*\s*={3,}$", s):
+            in_failure_block = False
+        if in_failure_block or _PYTEST_KEEP_RE.search(line):
+            if passed_count:
+                out.append(f"[pytest: {passed_count} passing test line(s) collapsed]")
+                passed_count = 0
+            out.append(line)
+        elif _PYTEST_PASS_RE.search(s) or (s and set(s) <= {".", "s", " "}):
+            passed_count += 1
+        elif s:
+            out.append(line)
+    if passed_count:
+        out.append(f"[pytest: {passed_count} passing test line(s) collapsed]")
+    return "\n".join(out).strip("\n")
+
+
+def _reduce_git(lines: List[str]) -> str:
+    out: List[str] = []
+    prog_count = 0
+    changed_files: List[str] = []
+    for line in lines:
+        if _GIT_HINT_RE.match(line):
+            continue
+        if _GIT_PROGRESS_RE.match(line.strip()):
+            prog_count += 1
+            continue
+        if prog_count:
+            out.append(f"[git: {prog_count} transfer progress line(s) collapsed]")
+            prog_count = 0
+        if line.startswith("diff --git "):
+            changed_files.append(line)
+        out.append(line)
+    if prog_count:
+        out.append(f"[git: {prog_count} transfer progress line(s) collapsed]")
+    # Collapse overly long untracked/log/context blocks while keeping errors and +/- changes
+    if len(out) > 80:
+        kept: List[str] = []
+        ctx_run: List[str] = []
+        for line in out:
+            is_important = _GIT_KEEP_RE.search(line) or line.startswith(("+", "-")) or line.startswith("[git:")
+            if is_important:
+                if len(ctx_run) > 6:
+                    kept.extend(ctx_run[:2])
+                    kept.append(f"  [... {len(ctx_run) - 4} context/unchanged lines collapsed ...]")
+                    kept.extend(ctx_run[-2:])
+                else:
+                    kept.extend(ctx_run)
+                ctx_run = []
+                kept.append(line)
+            else:
+                ctx_run.append(line)
+        if len(ctx_run) > 6:
+            kept.extend(ctx_run[:2])
+            kept.append(f"  [... {len(ctx_run) - 4} context/unchanged lines collapsed ...]")
+            kept.extend(ctx_run[-2:])
+        else:
+            kept.extend(ctx_run)
+        out = kept
+    return "\n".join(out).strip("\n")
+
+
+def _reduce_npm(lines: List[str], name: str) -> str:
+    out: List[str] = []
+    noise = 0
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        if _NPM_KEEP_RE.search(line):
+            if noise:
+                out.append(f"[{name}: {noise} verbose progress line(s) collapsed]")
+                noise = 0
+            out.append(line)
+        elif _NPM_NOISE_RE.match(s):
+            noise += 1
+        else:
+            out.append(line)
+    if noise:
+        out.append(f"[{name}: {noise} verbose progress line(s) collapsed]")
+    return "\n".join(out).strip("\n")
+
+
+def _reduce_cargo(lines: List[str]) -> str:
+    out: List[str] = []
+    compiled = 0
+    passed = 0
+    in_failures = False
+    for line in lines:
+        s = line.strip()
+        if s == "failures:":
+            in_failures = True
+        elif s.startswith("test result:"):
+            in_failures = False
+        if in_failures or _CARGO_KEEP_RE.search(line):
+            if compiled:
+                out.append(f"[cargo: {compiled} build step(s) collapsed]")
+                compiled = 0
+            if passed:
+                out.append(f"[cargo: {passed} passing test(s) collapsed]")
+                passed = 0
+            out.append(line)
+        elif _CARGO_PASS_RE.match(s):
+            passed += 1
+        elif _CARGO_NOISE_RE.match(line):
+            compiled += 1
+        elif s:
+            out.append(line)
+    if compiled:
+        out.append(f"[cargo: {compiled} build step(s) collapsed]")
+    if passed:
+        out.append(f"[cargo: {passed} passing test(s) collapsed]")
+    return "\n".join(out).strip("\n")
+
+
+def _reduce_docker(lines: List[str]) -> str:
+    out: List[str] = []
+    noise = 0
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        if _DOCKER_KEEP_RE.search(line):
+            if noise:
+                out.append(f"[docker: {noise} build/layer progress line(s) collapsed]")
+                noise = 0
+            out.append(line)
+        elif _DOCKER_NOISE_RE.match(line):
+            noise += 1
+        else:
+            out.append(line)
+    if noise:
+        out.append(f"[docker: {noise} build/layer progress line(s) collapsed]")
+    return "\n".join(out).strip("\n")
+
+
+def reduce_command_output(command: str, text: str) -> Tuple[str, Optional[str]]:
+    """Apply command-aware tokenjuice reduction for git, pytest, npm/pnpm, cargo, and docker."""
+    kind = _detect_reducer(command)
+    if not kind:
+        return text, None
+    lines = _normalize_lines(text)
+    if kind == "pytest":
+        reduced = _reduce_pytest(lines)
+    elif kind == "git":
+        reduced = _reduce_git(lines)
+    elif kind in ("npm", "pnpm"):
+        reduced = _reduce_npm(lines, kind)
+    elif kind == "cargo":
+        reduced = _reduce_cargo(lines)
+    elif kind == "docker":
+        reduced = _reduce_docker(lines)
+    else:
+        return text, None
+    return compact(reduced), kind
+
+
+def compact_command(command: str, text: str) -> str:
+    reduced, kind = reduce_command_output(command, text)
+    return reduced if kind is not None else compact(text)
+
+
 def _quiet_after(session: Any, tool_name: str, args: Dict[str, Any], result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if tool_name not in ("bash", "process"):
         return None
+    command = str((args or {}).get("command") or "")
     content = list(result.get("content") or [])
-    changed, saved = False, 0
+    changed, saved, reducer_used = False, 0, None
     for k, b in enumerate(content):
-        if b.get("type") != "text" or len(b.get("text", "")) < 400:
+        orig = b.get("text", "")
+        if b.get("type") != "text" or len(orig) < 400:
             continue
-        new = compact(b["text"])
-        if len(b["text"]) - len(new) >= MIN_SAVING:
-            saved += len(b["text"]) - len(new)
+        reduced, reducer = reduce_command_output(command, orig)
+        new = reduced if reducer is not None else compact(orig)
+        threshold = 100 if reducer is not None else MIN_SAVING
+        if len(orig) - len(new) >= threshold:
+            saved += len(orig) - len(new)
             content[k] = dict(b, text=new)
             changed = True
+            if reducer is not None:
+                reducer_used = reducer
     if not changed:
         return None
     details = result.get("details")
-    details = {**details, "compacted": saved} if isinstance(details, dict) else details
+    if isinstance(details, dict):
+        details = {**details, "compacted": saved}
+        if reducer_used:
+            details["reducer"] = reducer_used
     return {**result, "content": content, "details": details}
 
 

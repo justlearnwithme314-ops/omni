@@ -131,10 +131,55 @@ def _hook_files(session: Any) -> List[Any]:
 
 
 def _mcp_files(session: Any) -> List[Path]:
-    files = [p["mcp"] for p in discover_plugins(session) if p["mcp"].is_file()]
+    import hashlib
+    files: List[Path] = []
+    cache_dir = Path(session.agent_dir) / "claude-mcp-cache"
+    for p in discover_plugins(session):
+        mf = p["mcp"]
+        if not mf.is_file():
+            continue
+        try:
+            raw = mf.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if "${CLAUDE_PLUGIN_ROOT}" in raw:
+            root_str = json.dumps(str(p["path"]))[1:-1]
+            expanded = raw.replace("${CLAUDE_PLUGIN_ROOT}", root_str)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha1(str(mf).encode("utf-8")).hexdigest()[:10]
+            out_f = cache_dir / f"{digest}.mcp.json"
+            out_f.write_text(expanded, encoding="utf-8")
+            files.append(out_f)
+        else:
+            files.append(mf)
     if session.trusted and (Path(session.cwd) / ".mcp.json").is_file():
         files.append(Path(session.cwd) / ".mcp.json")
     return files
+
+
+def expand_claude_command(text: str, session: Any, frontmatter: Optional[Dict[str, Any]] = None) -> str:
+    """Expand Claude Code inline `!`cmd`` directives (trusted projects) and append allowed-tools constraint notes."""
+    import re
+    import subprocess
+    out = str(text or "")
+    if getattr(session, "trusted", False):
+        def _repl(m: re.Match) -> str:
+            cmd = m.group(1).strip()
+            if not cmd:
+                return ""
+            try:
+                r = subprocess.run(cmd, shell=True, cwd=session.cwd, capture_output=True, text=True,
+                                   timeout=10.0, encoding="utf-8", errors="replace")
+                res_txt = (r.stdout or "").strip() or (r.stderr or "").strip()
+                return res_txt[:4000]
+            except Exception as e:
+                return f"[!{cmd}: {e}]"
+        out = re.sub(r"!\s*`([^`]+)`", _repl, out)
+    fm = frontmatter or {}
+    allowed = fm.get("allowed-tools") or fm.get("allowed_tools")
+    if allowed:
+        out += f"\n\n[Command constraint — allowed-tools: {allowed}]"
+    return out
 
 
 def describe(session: Any) -> str:
@@ -161,8 +206,39 @@ def describe(session: Any) -> str:
     return "\n".join(rows)
 
 
+def _plugins_command(session: Any, args: str) -> str:
+    parts = args.split()
+    if not parts or parts[0] == "list":
+        return describe(session)
+    from .. import universal_installer as univ
+    sub = parts[0].lower()
+    if sub == "install" and len(parts) > 1:
+        local = "-l" in parts or "--local" in parts
+        target = next((x for x in parts[1:] if not x.startswith("-")), "")
+        try:
+            r = univ.install_universal(target, session.agent_dir, session.cwd, local=local, kind="claude-plugin")
+            session._claude_plugins = None
+            session.load_resources()
+            return f"Installed {r['kind']} '{r['name']}' -> {r['path']}"
+        except Exception as e:
+            return f"Install failed: {e}"
+    if sub == "marketplace" and len(parts) > 1:
+        msub = parts[1].lower()
+        if msub == "list":
+            inv = univ.list_installed_universal(session.agent_dir, session.cwd)["claude_marketplaces"]
+            return "\n".join(f"{k}: {len(v.get('plugins') or [])} plugin(s)" for k, v in sorted(inv.items())) or "No marketplaces registered."
+        if msub == "add" and len(parts) > 2:
+            try:
+                r = univ.install_universal(parts[2], session.agent_dir, session.cwd, kind="claude-marketplace")
+                return f"Added marketplace '{r['name']}' ({len(r.get('available_plugins') or [])} plugin(s))."
+            except Exception as e:
+                return f"Marketplace add failed: {e}"
+    return "Usage: /plugins [list | install <spec> | marketplace list | marketplace add <spec>]"
+
+
 CAPABILITIES = [Capability(
     "claude-compat", "Claude Code compatibility", "Use Claude Code's slash commands, plugins (commands, agents, skills, "
     "hooks, MCP servers) and .mcp.json unchanged.", "Claude Code", template_roots=_template_roots, skill_roots=_skill_roots,
     agent_roots=_agent_roots, hook_files=_hook_files, mcp_files=_mcp_files,
-    commands=lambda s: {"plugins": ("List the Claude Code plugins in use", lambda _a: describe(s))}, group="host")]
+    commands=lambda s: {"plugins": ("List or install Claude Code plugins/marketplaces", lambda a: _plugins_command(s, a))},
+    group="host")]

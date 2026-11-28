@@ -289,8 +289,9 @@ class AgentSession:
             self._init_tools()
             self._start_mcp()
             self.last_system_prompt = self.system_prompt()
+            self.emit("project_trust", {"cwd": self.cwd, "trusted": self.trusted}, to_ui=False)
             self.emit("session_start", {"reason": "startup"})
-            self.emit("resources_discover", {"reason": "startup"})
+            self._apply_discovered_resources(self.emit("resources_discover", {"reason": "startup"}))
         finally:
             self._ready.set()
 
@@ -306,8 +307,9 @@ class AgentSession:
             self._init_tools()
             self._start_mcp()
             self.last_system_prompt = self.system_prompt()
+            self.emit("project_trust", {"cwd": self.cwd, "trusted": self.trusted}, to_ui=False)
             self.emit("session_start", {"reason": "startup"})
-            self.emit("resources_discover", {"reason": "startup"})
+            self._apply_discovered_resources(self.emit("resources_discover", {"reason": "startup"}))
         except Exception as e:  # the window is already up: report, never crash it
             self.diagnostics.append(f"startup: {type(e).__name__}: {e}")
         finally:
@@ -370,6 +372,11 @@ class AgentSession:
         self.shadowed_skills: List[res.Skill] = []
         self.shadowed_templates: List[res.PromptTemplate] = []
         cap_roots = [str(p) for p in self.caps.skill_roots()]  # other harnesses' skill folders (skills-universal)
+        if self.profile.get("bundled_skills"):
+            from .profiles import PROJECT_ROOT
+            bundled = PROJECT_ROOT / "skills"
+            if bundled.is_dir() and str(bundled) not in cap_roots:
+                cap_roots.append(str(bundled))
         self.skills = [] if self.opts.no_skills else res.discover_skills(self.cwd, self.agent_dir, self.trusted,
                                                                          list(self.settings.get("skills") or []) + pkg_skills + self.opts.skills + cap_roots, diag,
                                                                          self.shadowed_skills)
@@ -385,8 +392,42 @@ class AgentSession:
             if roots:
                 self.templates += [t for t in res.discover_templates(self.cwd, Path("/nonexistent"), False, roots)
                                    if t.name not in own]
-        self.context_files = [] if self.opts.no_context_files else res.load_context_files(self.cwd, self.agent_dir)
+        self.context_files = [] if self.opts.no_context_files else res.load_context_files(
+            self.cwd, self.agent_dir, include_identity=bool(self.profile.get("include_identity")))
         self.diagnostics.extend(diag)
+
+    def _apply_discovered_resources(self, r: Any) -> None:
+        if not isinstance(r, dict):
+            return
+        changed = False
+        diag: List[str] = []
+        skill_paths = [str(p) for p in (r.get("skillPaths") or []) if p]
+        if skill_paths and not self.opts.no_skills:
+            found = res.discover_skills(self.cwd, self.agent_dir, self.trusted, skill_paths, diag, self.shadowed_skills)
+            found = self.caps.filter_skills(found, diag)
+            existing = {k.name for k in self.skills}
+            added = [k for k in found if k.name not in existing]
+            if added:
+                self.skills.extend(added)
+                changed = True
+        prompt_paths = [str(p) for p in (r.get("promptPaths") or []) if p]
+        if prompt_paths and not self.opts.no_prompt_templates:
+            found_t = res.discover_templates(self.cwd, self.agent_dir, self.trusted, prompt_paths, self.shadowed_templates)
+            existing_t = {t.name for t in self.templates}
+            added_t = [t for t in found_t if t.name not in existing_t]
+            if added_t:
+                self.templates.extend(added_t)
+                changed = True
+        theme_paths = [Path(str(p)) for p in (r.get("themePaths") or []) if p]
+        if theme_paths:
+            try:
+                from .tui.theme import load_custom_themes
+                load_custom_themes(theme_paths)
+            except Exception as e:
+                diag.append(f"themes: {e}")
+        self.diagnostics.extend(diag)
+        if changed:
+            self.last_system_prompt = self.system_prompt()
 
     def _start_extensions(self) -> None:
         plugin_dir = Path(self.opts.omni_plugin_dir) if self.opts.omni_plugin_dir else None
@@ -430,7 +471,14 @@ class AgentSession:
         ctx = self.sessions.build_context()
         m = None
         if self.opts.model:
-            m = self.registry.resolve(self.opts.model, self.opts.provider)
+            if self.opts.model.startswith("@"):
+                from .model_roles import resolve_role
+                m = resolve_role(self, self.opts.model)
+            if not m:
+                m = self.registry.resolve(self.opts.model, self.opts.provider)
+            if not m:
+                from .model_roles import resolve_role
+                m = resolve_role(self, self.opts.model)
             if not m:
                 self.diagnostics.append(f"Unknown model '{self.opts.model}'")
         if not m and ctx.get("model") and ctx["model"].get("provider"):
@@ -496,6 +544,7 @@ class AgentSession:
                 self._mcp_auto.add("tool_search")
         self.active_tool_names = names
         self._notify({"type": "mcp_status"})
+        self.emit("mcp_servers_change", {"servers": sorted(self.mcp.servers)}, to_ui=False)
 
     def _init_tools(self) -> None:
         o = self.opts
@@ -507,6 +556,9 @@ class AgentSession:
             profile_tools = self.profile.get("tools") if self.profile.get("name") != "core" else None
             names = resolve_tool_list(o.tools or profile_tools or self.settings.get("defaultTools"), DEFAULT_TOOLS)
             names = [n for n in names if n not in o.exclude_tools]
+        if not o.no_tools and "powershell" in names and "powershell" not in self.builtin_tools:
+            from .tools.powershell import powershell_tool
+            self.builtin_tools["powershell"] = powershell_tool(self.cwd, lambda: self.settings, self._bash_env)
         if not o.no_tools:
             for name in self.caps.tools:
                 if name not in names and name not in o.exclude_tools:
@@ -656,7 +708,11 @@ class AgentSession:
             name, _, args = text[1:].partition(" ")
             t = next((t for t in self.templates if t.name == name), None)
             if t:
-                return res.expand_template(t, args)
+                expanded = res.expand_template(t, args)
+                if self.caps.is_enabled("claude-compat"):
+                    from .caps.claude_compat import expand_claude_command
+                    expanded = expand_claude_command(expanded, self, getattr(t, "frontmatter", None))
+                return expanded
         return text
 
     def prompt(self, text: str, images: Optional[List[Dict[str, Any]]] = None, source: str = "interactive") -> None:
@@ -671,6 +727,13 @@ class AgentSession:
                 if hit.entry.kind == "extension":
                     self.ext.run_command(hit.entry.name, hit.args, (hit.entry.ref or {}).get("id"))
                     return
+                if hit.entry.kind == "skill":
+                    from .caps.skills import dispatch_command_skill, parse_command_dispatch
+                    if parse_command_dispatch(hit.entry.ref) is not None:
+                        res_d = dispatch_command_skill(hit.entry.ref, hit.args, self)
+                        self._notify({"type": "notice", "level": "error" if res_d.get("isError") else "info",
+                                      "message": res_d.get("text", "")})
+                        return
                 text = cs.prompt_text(hit.entry, hit.args, unique=len(hit.candidates) == 1 and not hit.explicit)
         r = self.emit("input", {"text": text, "images": images or [], "source": source}, to_ui=False)
         if isinstance(r, dict):
@@ -688,7 +751,11 @@ class AgentSession:
             text = f"{text}\n\n{extra}"
         content: Any = text if not images else [{"type": "text", "text": text}] + list(images)
         user_msg = {"role": "user", "content": content, "timestamp": now_ms()}
-        self.run([user_msg])
+        self.emit("ui_prompt_start", {"source": source, "text": text}, to_ui=False)
+        try:
+            self.run([user_msg])
+        finally:
+            self.emit("ui_prompt_end", {"source": source}, to_ui=False)
 
     def steer(self, text: str) -> None:
         with self._lock:
@@ -865,6 +932,9 @@ class AgentSession:
                 continue
             if isinstance(r, dict) and r.get("continue"):
                 continue
+            r_settle = self.emit("agent_before_settle", {"turnIndex": turn, "message": msg, "toolResults": results}, to_ui=False)
+            if isinstance(r_settle, dict) and r_settle.get("continue"):
+                continue
             return "completed"
 
     def _apply_boundary_entry(self, d: Dict[str, Any]) -> None:
@@ -884,7 +954,14 @@ class AgentSession:
         if self.settings.get("images.blockImages", False):
             llm = block_images(llm)
         llm = self.caps.context(llm)
-        return {"systemPrompt": self.system_prompt(), "messages": llm, "tools": self.tool_declarations()}
+        sys_prompt = self.system_prompt()
+        r_sys = self.emit("context_with_system", {"systemPrompt": sys_prompt, "messages": llm}, to_ui=False)
+        if isinstance(r_sys, dict):
+            if isinstance(r_sys.get("systemPrompt"), str):
+                sys_prompt = r_sys["systemPrompt"]
+            if isinstance(r_sys.get("messages"), list):
+                llm = r_sys["messages"]
+        return {"systemPrompt": sys_prompt, "messages": llm, "tools": self.tool_declarations()}
 
     def tool_declarations(self) -> List[Dict[str, Any]]:
         """Declarations sent to the model. With codemode active its description lists the callable tools, and
@@ -944,6 +1021,11 @@ class AgentSession:
         r = self.emit("before_provider_request", {"payload": context, "model": model}, to_ui=False)
         if isinstance(r, dict) and isinstance(r.get("payload"), dict) and "messages" in r["payload"]:
             context = r["payload"]
+        self.emit("cache_warming_decision", {"model": model, "reason": reason}, to_ui=False)
+        extra_headers: Dict[str, str] = {}
+        rh = self.emit("before_provider_headers", {"model": model, "headers": dict(model.get("headers") or {})}, to_ui=False)
+        if isinstance(rh, dict) and isinstance(rh.get("headers"), dict):
+            extra_headers = {str(k): str(v) for k, v in rh["headers"].items()}
         retry = self.settings.get("retry") or {}
         max_retries = int(retry.get("maxRetries", 3)) if retry.get("enabled", True) else 0
         attempt = 0
@@ -958,8 +1040,9 @@ class AgentSession:
                        "api": model.get("api"), "usage": empty_usage(), "stopReason": "stop", "timestamp": now_ms()}
             started = False
             try:
+                merged_headers = {**(model.get("headers") or {}), **extra_headers} or None
                 options = {"apiKey": api_key, "reasoning": level if model.get("reasoning") else None,
-                           "signal": self.signal, "onResponse": self._on_provider_response, "headers": model.get("headers")}
+                           "signal": self.signal, "onResponse": self._on_provider_response, "headers": merged_headers}
                 if model.get("api") == "google-antigravity":  # the Cloud Code project found at sign-in
                     options["projectId"] = self.auth.credential_extra(model["provider"]).get("projectId")
                 elif model.get("api") in ("openai-codex-responses", "github-copilot"):  # ChatGPT workspace / GHE host
@@ -967,9 +1050,11 @@ class AgentSession:
                     options.update({k: extra[k] for k in ("accountId", "enterpriseUrl") if extra.get(k)})
                 for ev in ai_stream(model, context, options):
                     if ev["type"] == "start":
+                        self.emit("provider_stream_event", {"event": ev}, to_ui=False)
                         self.emit("message_start", {"message": partial})
                         started = True
                     elif ev["type"] == "done":
+                        self.emit("provider_stream_event", {"event": ev}, to_ui=False)
                         msg = ev["message"]
                         msg["thinkingLevel"] = level
                         r2 = self.emit("message_end", {"message": msg})
@@ -1009,10 +1094,13 @@ class AgentSession:
                         delay = min(max(delay, e.retry_after), float(retry.get("maxAgentDelayMs", 60000)) / 1000)
                     self._notify({"type": "auto_retry_start", "attempt": attempt, "maxAttempts": max_retries,
                                   "delayMs": int(delay * 1000), "errorMessage": str(e)})
+                    self.emit("auto_retry_start", {"attempt": attempt, "maxAttempts": max_retries,
+                                                   "delayMs": int(delay * 1000), "errorMessage": str(e)}, to_ui=False)
                     end = time.time() + delay
                     while time.time() < end and not self.signal.aborted:
                         time.sleep(0.1)
                     self._notify({"type": "auto_retry_end", "attempt": attempt})
+                    self.emit("auto_retry_end", {"attempt": attempt}, to_ui=False)
                     if self.signal.aborted:
                         return None
                     if self.model and self.model.get("virtual"):
@@ -1278,6 +1366,13 @@ class AgentSession:
             elif e.get("type") in ("compaction", "branch_summary", "usage") and e.get("usage"):
                 u = e["usage"]
                 t["cost"] += (u.get("cost") or {}).get("total", 0) or 0
+            elif e.get("type") == "custom" and e.get("customType") == "subagent-usage":
+                data = e.get("data") or {}
+                u = data.get("usage") or {}
+                t["input"] += u.get("input", 0) or 0
+                t["output"] += u.get("output", 0) or 0
+                t["cost"] += u.get("cost", 0) or 0
+                t["toolCalls"] += data.get("toolCalls", 0) or 0
         return t
 
     # ================================================================================== compaction
@@ -1311,16 +1406,20 @@ class AgentSession:
         to_summarize = entries[:cut_idx]
         first_kept = entries[cut_idx]["id"]
         tokens_before = self.context_usage()["tokens"]
-        r = self.emit("session_before_compact", {"preparation": {"firstKeptEntryId": first_kept, "tokensBefore": tokens_before,
-                                                                 "reason": reason}, "customInstructions": custom_instructions},
-                      to_ui=False)
+        prep = {"firstKeptEntryId": first_kept, "tokensBefore": tokens_before, "reason": reason}
+        r = self.emit("session_before_compact", {"preparation": prep, "customInstructions": custom_instructions}, to_ui=False)
+        if not (isinstance(r, dict) and (r.get("cancel") or isinstance(r.get("compaction"), dict))):
+            r = self.caps.on_compact({**prep, "entries": to_summarize, "previousCompaction": prev}, custom_instructions) or r
         if isinstance(r, dict) and r.get("cancel"):
             return None
         self._notify({"type": "auto_compaction_start" if reason != "manual" else "compaction_start", "reason": reason})
-        summary, usage, from_hook = None, None, False
+        if reason != "manual":
+            self.emit("auto_compaction_start", {"reason": reason}, to_ui=False)
+        summary, usage, details, from_hook = None, None, None, False
         if isinstance(r, dict) and isinstance(r.get("compaction"), dict):
             summary = r["compaction"].get("summary")
             first_kept = r["compaction"].get("firstKeptEntryId", first_kept)
+            details = r["compaction"].get("details")
             from_hook = True
         if summary is None:
             msgs = convert_to_llm([m for e in to_summarize for m in SessionManager.entry_to_messages(e)])
@@ -1346,17 +1445,20 @@ class AgentSession:
                 return None
             summary = text_of(reply["content"]).strip()
             usage = reply.get("usage")
-        files_read, files_mod = set(), set()
-        for e in to_summarize:
-            m = e.get("message") or {}
-            for b in m.get("content") or [] if isinstance(m.get("content"), list) else []:
-                if b.get("type") == "toolCall":
-                    p = (b.get("arguments") or {}).get("path")
-                    if p:
-                        (files_read if b["name"] == "read" else files_mod if b["name"] in ("write", "edit") else set()).add(p)
-        entry = self.sessions.append_compaction(summary, first_kept, tokens_before,
-                                                {"readFiles": sorted(files_read), "modifiedFiles": sorted(files_mod)}, from_hook, usage)
+        if details is None:
+            files_read, files_mod = set(), set()
+            for e in to_summarize:
+                m = e.get("message") or {}
+                for b in m.get("content") or [] if isinstance(m.get("content"), list) else []:
+                    if b.get("type") == "toolCall":
+                        p = (b.get("arguments") or {}).get("path")
+                        if p:
+                            (files_read if b["name"] == "read" else files_mod if b["name"] in ("write", "edit") else set()).add(p)
+            details = {"readFiles": sorted(files_read), "modifiedFiles": sorted(files_mod)}
+        entry = self.sessions.append_compaction(summary, first_kept, tokens_before, details, from_hook, usage)
         self.emit("session_compact", {"compactionEntry": entry, "fromExtension": from_hook})
+        if reason != "manual":
+            self.emit("auto_compaction_end", {"compactionEntry": entry, "fromExtension": from_hook}, to_ui=False)
         self._notify({"type": "compaction_end", "entry": entry})
         return entry
 
@@ -1411,6 +1513,8 @@ class AgentSession:
         if ctx.get("thinkingLevel"):
             self.thinking_level = clamp_thinking(self.model, ctx["thinkingLevel"])
         self.emit("session_start", {"reason": reason})
+        if reason in ("new", "resume"):
+            self.emit("session_switch", {"reason": reason}, to_ui=False)
         self._notify({"type": "session_replaced", "reason": reason})
         return True
 
@@ -1473,11 +1577,19 @@ class AgentSession:
             sig = AbortSignal()
             self.signal = self.signal or sig
             self._notify({"type": "bash_start", "command": command})
-            raw = run_shell(command, self.cwd, signal=sig, on_output=lambda t: self._notify({"type": "bash_output", "chunk": t}),
-                            shell_path=self.settings.get("shellPath"), prefix=self.settings.get("shellCommandPrefix"), env=self._bash_env())
-            tr = truncate_tail(raw["output"])
-            result = {"output": tr["content"], "exitCode": raw["exitCode"], "cancelled": raw["cancelled"],
-                      "truncated": raw["truncated"], "fullOutputPath": raw["fullOutputPath"]}
+            bash_ops = getattr(self, "bash_operations", None)
+            if bash_ops is not None:
+                from .tools.operations import run_user_bash
+                raw = run_user_bash(command, self.cwd, operations=bash_ops, signal=sig,
+                                    on_output=lambda t: self._notify({"type": "bash_output", "chunk": t}),
+                                    env=self._bash_env())
+            else:
+                raw = run_shell(command, self.cwd, signal=sig, on_output=lambda t: self._notify({"type": "bash_output", "chunk": t}),
+                                shell_path=self.settings.get("shellPath"), prefix=self.settings.get("shellCommandPrefix"), env=self._bash_env())
+            tr = truncate_tail(raw.get("output", ""))
+            result = {"output": tr["content"], "exitCode": raw.get("exitCode"), "cancelled": bool(raw.get("cancelled")),
+                      "truncated": bool(tr.get("truncated") or raw.get("truncated")),
+                      "fullOutputPath": raw.get("fullOutputPath") or tr.get("fullOutputPath")}
             if self.signal is sig:
                 self.signal = None
         msg = {"role": "bashExecution", "command": command, **result, "timestamp": now_ms()}
@@ -1538,4 +1650,4 @@ class AgentSession:
         self._mcp_auto = set()
         self._start_mcp()
         self.emit("session_start", {"reason": "reload"})
-        self.emit("resources_discover", {"reason": "reload"})
+        self._apply_discovered_resources(self.emit("resources_discover", {"reason": "reload"}))

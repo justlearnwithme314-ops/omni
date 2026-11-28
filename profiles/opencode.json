@@ -1,0 +1,21 @@
+{
+  "name": "opencode",
+  "extends": "lean",
+  "description": "OpenCode workflow: glob permissions, doom-loop guard, apply_patch, batch, shadow snapshots (/undo /redo), formatters, LSP and plan mode.",
+  "accent": "#7dcfff",
+  "bundled_skills": true,
+  "capabilities": [
+    "opencode-compat",
+    "opencode-snapshot",
+    "todo",
+    "task",
+    "ask",
+    "fetch",
+    "web-search",
+    "lsp",
+    "diagnostics",
+    "plan",
+    "approvals",
+    "secrets"
+  ]
+}

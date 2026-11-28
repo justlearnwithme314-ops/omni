@@ -24,6 +24,10 @@ const VIRTUAL = [
   [/^(?:typebox|@sinclair\/typebox)(?:\/.*)?$/, "typebox.mjs"],
   [/^openclaw(?:\/plugin-sdk(?:\/.*)?)?$/, "openclaw-sdk.mjs"],
 ];
+// Direct-import virtual shims whose module default export is not a namespace proxy (e.g., opencode-plugin exports default adaptOpenCodePlugin + named exports).
+const DIRECT_VIRTUAL = [
+  [/^@opencode-ai\/(?:plugin|sdk)(?:\/.*)?$/, "opencode-plugin.mjs"],
+];
 export const VIRTUAL_RE = /^(?:@(?:earendil-works|mariozechner|oh-my-pi)\/pi-[a-z-]+(?:\/[^"']*)?|typebox(?:\/[^"']*)?|@sinclair\/typebox(?:\/[^"']*)?|openclaw(?:\/plugin-sdk(?:\/[^"']*)?)?)$/;
 
 const FALLBACK_ROOTS = [
@@ -60,6 +64,9 @@ export async function resolve(specifier, context, nextResolve) {
   for (const [re, file] of VIRTUAL) {
     if (re.test(specifier)) return { url: SHIM(file), shortCircuit: true };
   }
+  for (const [re, file] of DIRECT_VIRTUAL) {
+    if (re.test(specifier)) return { url: SHIM(file), shortCircuit: true };
+  }
   try {
     return await nextResolve(specifier, context);
   } catch (err) {
@@ -73,6 +80,12 @@ export async function resolve(specifier, context, nextResolve) {
       try {
         return await nextResolve(specifier, { ...context, parentURL: pathToFileURL(path.join(root, "_.js")).href });
       } catch {}
+    }
+    if (specifier === "zod") {
+      return {
+        url: "data:text/javascript,const _z = globalThis.__omniPi?.zod || {}; export const z = _z; export const ZodError = _z.ZodError; export const ZodType = _z.ZodType; export default _z;",
+        shortCircuit: true,
+      };
     }
     if (/^@oh-my-pi\//.test(specifier)) return { url: SHIM("generic.mjs"), shortCircuit: true };
     throw err;
@@ -109,7 +122,7 @@ function cached(file, compile) {
   let key;
   try {
     const st = statSync(file);
-    key = createHash("sha1").update(`${file}\0${st.mtimeMs}\0${st.size}\0v4`).digest("hex");
+    key = createHash("sha1").update(`${file}\0${st.mtimeMs}\0${st.size}\0v5`).digest("hex");
   } catch { return compile(); }
   const hit = path.join(CACHE_DIR, key + ".js");
   try { return readFileSync(hit, "utf8"); } catch {}

@@ -3,6 +3,7 @@
   "extends": "lean",
   "description": "Coding workhorse: todo, subagents, questions, fetch, context checkpoints, plan mode and AST search on top of lean.",
   "accent": "#f7768e",
+  "bundled_skills": true,
   "capabilities": [
     "todo",
     "task",

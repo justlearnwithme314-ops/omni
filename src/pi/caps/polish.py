@@ -132,7 +132,8 @@ def _commit_command(session: Any, args: str) -> str:
     scope = "the staged changes" if staged else "all changes to tracked files"
     ui = session.ui
     if getattr(ui, "has_ui", False) and not yes:
-        if not ui.confirm("Commit " + scope + "?", message):
+        confirm_fn = ui.ext_confirm if hasattr(ui, "ext_confirm") else ui.confirm
+        if not confirm_fn("Commit " + scope + "?", message):
             return "Not committed. The proposed message was:\n" + message
     elif not yes:
         return f"Proposed message for {scope} (run /commit --yes to commit with it):\n{message}"

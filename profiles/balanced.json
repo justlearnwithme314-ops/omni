@@ -3,6 +3,7 @@
   "extends": "lean",
   "description": "Everyday work: lean + todo, ask, fetch, search, diagnostics, approvals for destructive commands, Hermes plugins, Omni tools.",
   "accent": "#9ece6a",
+  "bundled_skills": true,
   "capabilities": [
     "todo",
     "ask",

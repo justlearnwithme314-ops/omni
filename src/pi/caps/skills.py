@@ -18,14 +18,16 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from ..tools.base import ToolDef, ToolError, text_result
+from ..tools.base import ToolContext, ToolDef, ToolError, text_result
 from . import Capability
 
 _NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _OS_OPENCLAW = {"win32": "win32", "darwin": "darwin", "linux": "linux"}
 _OS_HERMES = {"win32": "windows", "darwin": "macos", "linux": "linux"}
+IDENTITY_FILES = ("SOUL.md", "IDENTITY.md", "BOOTSTRAP.md")
+MAX_IDENTITY_CHARS = 8000
 
 
 def _platform() -> str:
@@ -33,16 +35,37 @@ def _platform() -> str:
 
 
 def _universal_roots(session: Any) -> List[Path]:
+    from ..profiles import PROJECT_ROOT
     home = Path.home()
-    roots = [home / ".claude" / "skills", home / ".hermes" / "skills", home / ".openclaw" / "skills",
-             home / ".openclaw" / "workspace" / "skills", home / ".omp" / "agent" / "skills", home / ".codex" / "skills"]
+    roots = [
+        home / ".claude" / "skills",
+        home / ".hermes" / "skills",
+        home / ".openclaw" / "skills",
+        home / ".openclaw" / "workspace" / "skills",
+        home / ".omp" / "agent" / "skills",
+        home / ".codex" / "skills",
+        home / ".config" / "opencode" / "skills",
+        home / ".cursor" / "skills",
+        PROJECT_ROOT / "skills",
+    ]
     if session.trusted:
-        roots += [Path(session.cwd) / ".claude" / "skills", Path(session.cwd) / ".openclaw" / "skills",
-                  Path(session.cwd) / ".hermes" / "skills"]
+        roots += [
+            Path(session.cwd) / ".claude" / "skills",
+            Path(session.cwd) / ".openclaw" / "skills",
+            Path(session.cwd) / ".hermes" / "skills",
+            Path(session.cwd) / ".opencode" / "skills",
+            Path(session.cwd) / ".cursor" / "skills",
+        ]
     extra = session.profile.get("skill_dirs")
     if isinstance(extra, list):
         roots += [Path(os.path.expanduser(str(e))) for e in extra]
     return [r for r in roots if r.is_dir()]
+
+
+def _bundled_skill_roots(_session: Any) -> List[Path]:
+    from ..profiles import PROJECT_ROOT
+    d = PROJECT_ROOT / "skills"
+    return [d] if d.is_dir() else []
 
 
 def _meta(fm: Dict[str, Any], *keys: str) -> Dict[str, Any]:
@@ -60,8 +83,34 @@ def _meta(fm: Dict[str, Any], *keys: str) -> Dict[str, Any]:
     return {}
 
 
+def _lookup_dotted(obj: Any, dotted: str) -> Tuple[bool, Any]:
+    cur = obj
+    for part in str(dotted).split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def _session_config(session: Any) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {}
+    settings_obj = getattr(session, "settings", None)
+    if settings_obj is not None and isinstance(getattr(settings_obj, "data", None), dict):
+        cfg.update(settings_obj.data)
+    prof = getattr(session, "profile", None)
+    if isinstance(prof, dict):
+        for k, v in prof.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                merged = dict(cfg[k])
+                merged.update(v)
+                cfg[k] = merged
+            else:
+                cfg[k] = v
+    return cfg
+
+
 def gate_reason(fm: Dict[str, Any], env: Optional[Dict[str, str]] = None, which=shutil.which,
-                platform: Optional[str] = None) -> Optional[str]:
+                platform: Optional[str] = None, config: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Why a skill should be hidden on this machine (None = show it)."""
     env = os.environ if env is None else env
     plat = platform or _platform()
@@ -84,7 +133,185 @@ def gate_reason(fm: Dict[str, Any], env: Optional[Dict[str, str]] = None, which=
     no_env = [e for e in req.get("env") or [] if not env.get(str(e))]
     if no_env:
         return f"needs {', '.join(map(str, no_env))} set"
+    req_cfg = req.get("config")
+    if req_cfg:
+        cfg_map = config if isinstance(config, dict) else {}
+        if isinstance(req_cfg, str):
+            req_items: List[Tuple[str, Any]] = [(req_cfg, True)]
+        elif isinstance(req_cfg, list):
+            req_items = [(str(k), True) for k in req_cfg]
+        elif isinstance(req_cfg, dict):
+            req_items = [(str(k), v) for k, v in req_cfg.items()]
+        else:
+            req_items = []
+        missing_cfg: List[str] = []
+        for path, expected in req_items:
+            found, val = _lookup_dotted(cfg_map, path)
+            if not found:
+                missing_cfg.append(path)
+            elif expected is True:
+                if not bool(val):
+                    missing_cfg.append(path)
+            elif val != expected:
+                missing_cfg.append(path)
+        if missing_cfg:
+            return f"needs config {', '.join(missing_cfg)}"
     return None
+
+
+def _frontmatter_of(skill_or_fm: Any) -> Dict[str, Any]:
+    if isinstance(skill_or_fm, dict):
+        return skill_or_fm
+    fm = getattr(skill_or_fm, "frontmatter", None)
+    return fm if isinstance(fm, dict) else {}
+
+
+def is_user_invocable(skill_or_fm: Any) -> bool:
+    """OpenClaw `user-invocable` frontmatter helper (defaults to True unless explicitly false)."""
+    fm = _frontmatter_of(skill_or_fm)
+    oc = _meta(fm, "openclaw", "clawdbot", "clawdis")
+    raw = fm.get("user-invocable") if "user-invocable" in fm else oc.get("user-invocable")
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in ("false", "0", "no", "off")
+
+
+def invocable_skills(skills: List[Any]) -> List[Any]:
+    return [s for s in skills if is_user_invocable(s)]
+
+
+def parse_command_dispatch(skill_or_fm: Any) -> Optional[Dict[str, Any]]:
+    """Parse OpenClaw `command-dispatch: tool`, `command-tool`, `arg-mode` frontmatter."""
+    fm = _frontmatter_of(skill_or_fm)
+    oc = _meta(fm, "openclaw", "clawdbot", "clawdis")
+    mode = fm.get("command-dispatch") if "command-dispatch" in fm else oc.get("command-dispatch")
+    if str(mode or "").strip().lower() != "tool":
+        return None
+    tool = str(fm.get("command-tool") or oc.get("command-tool") or "").strip()
+    if not tool:
+        return None
+    arg_mode = str(fm.get("arg-mode") or fm.get("command-arg-mode") or oc.get("arg-mode") or "raw").strip().lower()
+    return {
+        "dispatch": "tool",
+        "tool": tool,
+        "arg_mode": arg_mode,
+        "skill": getattr(skill_or_fm, "name", fm.get("name")),
+    }
+
+
+def dispatch_command_skill(skill: Any, args: str, session: Any) -> Dict[str, Any]:
+    """Execute a `command-dispatch: tool` skill directly without an LLM turn."""
+    spec = parse_command_dispatch(skill)
+    if spec is None:
+        raise ToolError(f"skill '{getattr(skill, 'name', skill)}' does not declare command-dispatch: tool")
+    tool_name = spec["tool"]
+    tool = session.all_tools().get(tool_name)
+    if tool is None:
+        raise ToolError(f"command-dispatch tool '{tool_name}' is not available in this session")
+    params_schema = tool.parameters if isinstance(tool.parameters, dict) else {}
+    props = params_schema.get("properties") if isinstance(params_schema.get("properties"), dict) else {}
+    required = list(params_schema.get("required") or [])
+    raw_args = str(args or "")
+    skill_name = getattr(skill, "name", "") or ""
+    if spec["arg_mode"] != "raw" and raw_args.strip().startswith("{"):
+        try:
+            parsed = json.loads(raw_args)
+            call_args = parsed if isinstance(parsed, dict) else {"command": raw_args}
+        except ValueError:
+            call_args = {"command": raw_args}
+    elif "command" in props or not props:
+        call_args = {"command": raw_args, "commandName": skill_name, "skillName": skill_name}
+    elif len(required) == 1 and required[0] in props:
+        call_args = {required[0]: raw_args}
+    else:
+        call_args = {"command": raw_args, "args": raw_args, "commandName": skill_name, "skillName": skill_name}
+
+    if hasattr(session, "_run_tool"):
+        msg = session._run_tool({"id": f"skill-{skill_name}", "name": tool_name, "arguments": call_args},
+                                tools={tool_name: tool}, nested=True)
+        res = {"content": msg.get("content") or [], "details": msg.get("details"), "isError": bool(msg.get("isError"))}
+    else:
+        why = session.caps.gate(tool_name, call_args) if hasattr(session, "caps") else None
+        if why:
+            res = text_result(why, is_error=True)
+        else:
+            res = tool.execute(f"skill-{skill_name}", call_args, getattr(session, "signal", None), None,
+                               ToolContext(cwd=session.cwd, signal=getattr(session, "signal", None),
+                                           model=getattr(session, "model", None), session=session))
+            if hasattr(session, "caps"):
+                res = session.caps.after_tool(tool_name, call_args, res)
+    text = "\n".join(b.get("text", "") for b in res.get("content") or [] if b.get("type") == "text").strip()
+    return {"dispatched": True, "tool": tool_name, "args": call_args, "result": res, "text": text, "isError": bool(res.get("isError"))}
+
+
+def inspect_install_specs(skill_or_fm: Any) -> List[Dict[str, Any]]:
+    """Summarize OpenClaw `metadata.openclaw.install` entries into normalized specs."""
+    fm = _frontmatter_of(skill_or_fm)
+    oc = _meta(fm, "openclaw", "clawdbot", "clawdis")
+    raw_list = oc.get("install")
+    if not isinstance(raw_list, list):
+        return []
+    specs: List[Dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        target = str(item.get("formula") or item.get("package") or item.get("module") or item.get("url") or "").strip()
+        cmd = ""
+        if kind == "brew" and target:
+            cmd = f"brew install {target}"
+        elif kind == "node" and target:
+            cmd = f"npm install -g {target}"
+        elif kind == "go" and target:
+            cmd = f"go install {target}"
+        elif kind == "uv" and target:
+            cmd = f"uv tool install {target}"
+        elif kind == "apt" and target:
+            cmd = f"apt-get install -y {target}"
+        elif kind == "download" and target:
+            cmd = f"download {target}"
+        specs.append({
+            "id": str(item.get("id") or f"{kind}:{target}" if target else kind),
+            "kind": kind,
+            "target": target,
+            "bins": [str(b) for b in item.get("bins") or []],
+            "os": [str(o) for o in item.get("os") or []],
+            "label": str(item.get("label") or cmd or kind),
+            "command": cmd,
+        })
+    return specs
+
+
+def load_identity_files(cwd: Any, agent_dir: Any, trusted: bool = True) -> List[Dict[str, str]]:
+    """Load OpenClaw SOUL.md, IDENTITY.md, and BOOTSTRAP.md from agent_dir and trusted cwd."""
+    found: Dict[str, Dict[str, str]] = {}
+    dirs = [Path(agent_dir)] if agent_dir else []
+    if trusted and cwd:
+        dirs.append(Path(cwd))
+    for folder in dirs:
+        if not folder.is_dir():
+            continue
+        for name in IDENTITY_FILES:
+            p = folder / name
+            if p.is_file():
+                try:
+                    content = p.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                if content:
+                    if len(content) > MAX_IDENTITY_CHARS:
+                        content = content[:MAX_IDENTITY_CHARS] + "\n[... truncated ...]"
+                    found[name] = {"name": name, "path": str(p), "content": content}
+    return [found[n] for n in IDENTITY_FILES if n in found]
+
+
+def format_identity_prompt(files: List[Dict[str, str]]) -> str:
+    if not files:
+        return ""
+    blocks = [f"## {f['name']}\n{f['content']}" for f in files if f.get("content")]
+    return "<openclaw_identity>\n" + "\n\n".join(blocks) + "\n</openclaw_identity>" if blocks else ""
 
 
 def fit_skills(skills: List[Any], budget_chars: int) -> List[Any]:
@@ -182,10 +409,28 @@ def _authoring_tools(session: Any) -> Dict[str, ToolDef]:
         execute=execute, prompt_snippet="Save reusable procedures as skills")}
 
 
+def _dispatch_commands(session: Any) -> Dict[str, Any]:
+    cmds: Dict[str, Any] = {}
+    for sk in getattr(session, "skills", []) or []:
+        if not is_user_invocable(sk):
+            continue
+        if parse_command_dispatch(sk) is not None:
+            cmds[sk.name] = (
+                f"Dispatch skill '{sk.name}' to tool: {sk.description[:80]}",
+                lambda args, _sk=sk: dispatch_command_skill(_sk, args, session)["text"],
+            )
+    return cmds
+
+
 CAPABILITIES = [
     Capability("skills-universal", "Universal skills", "Use skills installed for Claude Code, Hermes, OpenClaw, "
-               "Oh My Pi and Codex, with their OS / binary / env gating.", "OpenClaw, Hermes, Agent Skills",
-               skill_roots=_universal_roots, skill_filter=lambda s, sk: gate_reason(sk.frontmatter)),
+               "Oh My Pi and Codex, with their OS / binary / env / config gating and identity files.",
+               "OpenClaw, Hermes, Agent Skills",
+               skill_roots=_universal_roots,
+               skill_filter=lambda s, sk: gate_reason(sk.frontmatter, config=_session_config(s)),
+               live_prompt=lambda s: format_identity_prompt(
+                   load_identity_files(s.cwd, s.agent_dir, bool(getattr(s, "trusted", True)))),
+               commands=_dispatch_commands),
     Capability("skill-authoring", "Skill authoring", "The agent writes and maintains its own skills (skill_manage).",
-               "Hermes skill_manage, OpenClaw skill-workshop", tools=_authoring_tools),
+               "Hermes skill_manage, OpenClaw skill-workshop", tools=_authoring_tools, skill_roots=_bundled_skill_roots),
 ]

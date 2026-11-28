@@ -141,6 +141,15 @@ class CommandSources:
                 out.append(CommandEntry(n, "builtin", "pi", "pi", KIND_LABEL["builtin"], d, h, None, True, i))
             for i, (n, d, h) in enumerate(OMNI_EXTRAS):
                 out.append(CommandEntry(n, "omni", "omni", "omni", KIND_LABEL["omni"], d, h, None, True, i))
+            caps_mgr = getattr(self.s, "caps", None)
+            if caps_mgr is not None and hasattr(caps_mgr, "command_entries"):
+                known = {e.name for e in out}
+                for j, (cid, cname, cdesc) in enumerate(caps_mgr.command_entries(), start=len(OMNI_EXTRAS)):
+                    if cname in known:
+                        continue
+                    known.add(cname)
+                    out.append(CommandEntry(cname, "omni", "omni", "omni", f"Omni ({cid})", cdesc, None,
+                                            {"cap_id": cid}, True, j))
         ext = getattr(self.s, "ext", None)
         ext_cmds = list(getattr(ext, "command_list", None) or [])
         if not ext_cmds:  # older hosts / stand-ins only expose the name -> command map

@@ -133,6 +133,43 @@ def update_server_fields(path: str, name: str, fields: Dict[str, Any]) -> None:
     p.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def set_project_server_override(
+    agent_dir: Path,
+    cwd: str,
+    name: str,
+    *,
+    enabled: Optional[bool] = None,
+    exposure: Optional[str] = None,
+    tool_exposure: Optional[Dict[str, str]] = None,
+    remove: bool = False,
+) -> Path:
+    """Write, update, or remove a project-scoped override in `<cwd>/.pi/mcp.json`."""
+    path = Path(cwd) / ".pi" / "mcp.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except Exception:
+        data = {}
+    servers = data.setdefault("mcpServers", {})
+    if remove:
+        servers.pop(name, None)
+    else:
+        entry = dict(servers.get(name) or {})
+        if enabled is not None:
+            entry["enabled"] = bool(enabled)
+        if exposure is not None:
+            if exposure == "codemode-deferred":
+                exposure = "codemode"
+            if exposure not in EXPOSURES:
+                raise ValueError(f"unknown exposure '{exposure}'")
+            entry["exposure"] = exposure
+        if tool_exposure is not None:
+            entry["toolExposure"] = dict(tool_exposure)
+        servers[name] = entry
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return path
+
+
 # ============================================================================================ transports
 class McpError(Exception):
     pass
@@ -309,6 +346,7 @@ class McpServer:
         self.state = "disabled" if cfg.get("enabled") is False else "pending"
         self.error: Optional[str] = None
         self.tools: List[Dict[str, Any]] = []
+        self.prompts: List[Dict[str, Any]] = []
         self.instructions: str = ""
         self.capabilities: Dict[str, Any] = {}
         self.transport: Any = None
@@ -356,6 +394,8 @@ class McpServer:
         method = m.get("method")
         if method == "notifications/tools/list_changed":
             threading.Thread(target=self.refresh_tools, daemon=True).start()
+        elif method == "notifications/prompts/list_changed":
+            threading.Thread(target=self.refresh_prompts, daemon=True).start()
         elif method == "notifications/message":
             p = m.get("params") or {}
             self.mgr.log(self.name, p.get("level", "info"), p.get("logger", ""), json.dumps(p.get("data")) if not isinstance(p.get("data"), str) else p["data"])
@@ -405,6 +445,21 @@ class McpServer:
             msg["params"] = params
         self._raw_send(msg)
 
+    def _resolve_bearer_token(self) -> Optional[str]:
+        auth_cfg = self.cfg.get("auth")
+        provider = None
+        if isinstance(auth_cfg, dict) and auth_cfg.get("provider"):
+            provider = str(auth_cfg["provider"]).strip()
+        elif isinstance(auth_cfg, str) and auth_cfg.strip():
+            provider = auth_cfg.strip()
+        if provider:
+            from .ai.auth import AuthStorage
+            tok = AuthStorage(self.mgr.agent_dir).get_api_key(provider, transform=False)
+            if tok:
+                return tok
+        from .mcp_oauth import token_for
+        return token_for(self.mgr.agent_dir, self.name, self.cfg)
+
     # ---------------------------------------------------------------------------------- lifecycle
     def connect(self) -> None:
         if self.cfg.get("enabled") is False:
@@ -416,9 +471,8 @@ class McpServer:
             if self.cfg.get("command"):
                 self.transport = StdioTransport(self.cfg, self.mgr.cwd, self._on_message)
             else:
-                from .mcp_oauth import token_for
                 self.transport = HttpTransport(self.cfg, self._on_message,
-                                               token_getter=lambda: token_for(self.mgr.agent_dir, self.name, self.cfg))
+                                               token_getter=self._resolve_bearer_token)
             res = self.request("initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"roots": {"listChanged": False}},
                                               "clientInfo": CLIENT_INFO})
             if isinstance(self.transport, HttpTransport):
@@ -427,6 +481,11 @@ class McpServer:
             self.instructions = (res or {}).get("instructions") or ""
             self.notify("notifications/initialized")
             self.refresh_tools()
+            if "prompts" in self.capabilities:
+                try:
+                    self.refresh_prompts()
+                except Exception:
+                    pass
             self.state = "connected"
             self.needs_auth = False
         except Exception as e:
@@ -457,6 +516,18 @@ class McpServer:
         self.tools = tools
         self.mgr.changed()
 
+    def refresh_prompts(self) -> None:
+        prompts: List[Dict[str, Any]] = []
+        cursor = None
+        for _ in range(50):
+            res = self.request("prompts/list", {"cursor": cursor} if cursor else {}) or {}
+            prompts.extend(res.get("prompts") or [])
+            cursor = res.get("nextCursor")
+            if not cursor:
+                break
+        self.prompts = prompts
+        self.mgr.changed()
+
     def close(self) -> None:
         if self.transport is not None:
             try:
@@ -472,7 +543,8 @@ class McpManager:
     """All MCP servers of a session; exposes core ToolDefs and the system-prompt section."""
 
     def __init__(self, agent_dir: Path, cwd: str, trusted: bool, on_change: Optional[Callable[[], None]] = None,
-                 extra_files: Optional[List[Path]] = None):
+                 extra_files: Optional[List[Path]] = None,
+                 on_servers_change: Optional[Callable[[Dict[str, Any]], None]] = None):
         self.agent_dir, self.cwd, self.trusted = Path(agent_dir), cwd, trusted
         self.extra_files = list(extra_files or [])
         self.servers: Dict[str, McpServer] = {}
@@ -480,7 +552,15 @@ class McpManager:
         self.errors: List[str] = []
         self.options: Dict[str, Any] = {}
         self.on_change = on_change
+        self.on_servers_change = on_servers_change
+        self.hooks: Dict[str, List[Callable[..., None]]] = {}
         self._log_lock = threading.Lock()
+
+    def on(self, event: str, fn: Callable[..., None]) -> Callable[[], None]:
+        """Register a hook callback (e.g. `mcp_servers_change`). Returns an unsubscribe function."""
+        lst = self.hooks.setdefault(event, [])
+        lst.append(fn)
+        return lambda: lst.remove(fn) if fn in lst else None
 
     # ---------------------------------------------------------------------------------- config
     def load(self) -> None:
@@ -543,6 +623,21 @@ class McpManager:
                 self.on_change()
             except Exception:
                 pass
+        callbacks = list(self.hooks.get("mcp_servers_change") or [])
+        if self.on_servers_change is not None:
+            callbacks.append(self.on_servers_change)
+        if callbacks:
+            payload = {
+                "servers": {
+                    n: {"state": s.state, "tools": len(s.tools), "prompts": len(s.prompts), "exposure": s.exposure}
+                    for n, s in self.servers.items()
+                }
+            }
+            for fn in callbacks:
+                try:
+                    fn(payload)
+                except Exception:
+                    pass
 
     def log(self, server: str, level: str, logger: str, message: str) -> None:
         path = self.agent_dir / "mcp.log"
@@ -575,6 +670,7 @@ class McpManager:
                     out[name] = (self._wrap(s, t, name), exp, ns)
         res = self._resource_tools()
         out.update(res)
+        out.update(self._prompt_tools())
         return out
 
     def _wrap(self, s: McpServer, t: Dict[str, Any], name: str) -> ToolDef:
@@ -709,6 +805,95 @@ class McpManager:
                      "required": ["server", "uri"]}, read_res, read_only=True),
         ]
         return {d.name: (d, exp, ns) for d in defs}
+
+    # -------------------------------------------------------------------------------- prompts
+    def _prompt_servers(self) -> List[McpServer]:
+        return [s for s in self.servers.values()
+                if s.state == "connected" and ("prompts" in s.capabilities or s.prompts) and s.exposure != "hidden"]
+
+    def list_prompts(self, server: Optional[str] = None) -> List[Dict[str, Any]]:
+        """List MCP prompts across connected servers (`prompts/list`)."""
+        targets = [s for s in self.servers.values() if s.state == "connected" and (not server or s.name == server)]
+        if server and not targets:
+            raise McpError(f"MCP server {server} is not connected")
+        out: List[Dict[str, Any]] = []
+        for s in targets:
+            if "prompts" not in s.capabilities and not s.prompts:
+                continue
+            if not s.prompts:
+                try:
+                    s.refresh_prompts()
+                except Exception:
+                    pass
+            for pr in s.prompts:
+                out.append({"server": s.name, **pr})
+        return out
+
+    def get_prompt(self, server: str, name: str, arguments: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        """Fetch an expanded MCP prompt (`prompts/get`) from `server`."""
+        s = self.servers.get(server)
+        if s is None:
+            raise McpError(f"MCP server {server} is not configured")
+        if s.state != "connected":
+            s.connected.wait(10)
+            if s.state != "connected":
+                s.connect()
+            if s.state != "connected":
+                raise McpError(f"MCP server {server} is {s.state}: {s.error or ''}".strip())
+        params: Dict[str, Any] = {"name": name}
+        if arguments:
+            params["arguments"] = dict(arguments)
+        return s.request("prompts/get", params) or {}
+
+    def _prompt_tools(self) -> Dict[str, Tuple[ToolDef, str, Dict[str, Any]]]:
+        servers = self._prompt_servers()
+        if not servers:
+            return {}
+        rank = {"direct": 3, "codemode": 2, "deferred": 1}
+        exp = max((s.exposure for s in servers), key=lambda e: rank.get(e, 0))
+        ns = {"name": "mcp_prompts", "description": "Prompts offered by MCP servers", "instructions": ""}
+
+        def get_prompt_exec(_id, p, signal=None, on_update=None, ctx=None):
+            server = str(p.get("server") or "").strip()
+            name = str(p.get("name") or "").strip()
+            if not server or not name:
+                raise ToolError("server and name are required")
+            try:
+                res = self.get_prompt(server, name, p.get("arguments"))
+            except McpError as e:
+                raise ToolError(str(e))
+            parts: List[str] = []
+            if res.get("description"):
+                parts.append(str(res["description"]))
+            for msg in res.get("messages") or []:
+                role = msg.get("role", "user")
+                c = msg.get("content")
+                if isinstance(c, dict) and c.get("type") == "text":
+                    txt = c.get("text", "")
+                elif isinstance(c, list):
+                    txt = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+                else:
+                    txt = str(c or "")
+                parts.append(f"[{role}] {txt}".strip())
+            return {"content": [{"type": "text", "text": "\n\n".join(parts) or "(empty prompt)"}], "details": res}
+
+        td = ToolDef(
+            "get_mcp_prompt",
+            "get_mcp_prompt",
+            "Fetch a prompt template from an MCP server (`prompts/get`).",
+            {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name"},
+                    "name": {"type": "string", "description": "Prompt name"},
+                    "arguments": {"type": "object", "description": "Optional prompt arguments"},
+                },
+                "required": ["server", "name"],
+            },
+            get_prompt_exec,
+            read_only=True,
+        )
+        return {td.name: (td, exp, ns)}
 
     # --------------------------------------------------------------------------------- prompt
     def prompt_section(self) -> str:

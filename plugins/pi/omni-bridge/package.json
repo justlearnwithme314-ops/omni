@@ -1,0 +1,11 @@
+{
+  "name": "omni-bridge",
+  "version": "0.1.0",
+  "description": "Connect Omni/Pi sessions to external custom GUIs via WebSocket/HTTP panels and event webhooks.",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}

@@ -4,19 +4,22 @@
                   `fetch`. Backends, first one configured wins (or set OMNI_SEARCH_BACKEND):
                     tavily  TAVILY_API_KEY      brave  BRAVE_API_KEY      exa  EXA_API_KEY
                     duckduckgo                  no key; HTML scraping, best effort
-`session_search`  (Hermes `session_search`) finds earlier conversations by text, across all projects, by scanning
-                  the JSONL session files. Also available as `/search <words>`.
+`session_search`  (Hermes `session_search`) finds earlier conversations across all projects using an incremental
+                  SQLite FTS5 index (`<agent-dir>/sessions_fts.sqlite` with BM25 ranking and tool-call metadata),
+                  automatically falling back to linear JSONL scan if SQLite lacks FTS5. Also available as `/search <words>`.
 """
 from __future__ import annotations
 
+import contextlib
 import html
 import json
 import os
 import re
+import sqlite3
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..tools.base import ToolDef, ToolError, check_abort, text_result
 from . import Capability
@@ -87,6 +90,15 @@ BACKENDS: Dict[str, Callable[[str, int], List[Dict[str, str]]]] = {"tavily": _ta
                                                                   "duckduckgo": _duckduckgo}
 
 
+def register_web_search_provider(name: str, fn: Callable[[str, int], List[Dict[str, str]]]) -> None:
+    """Register or replace a web search backend in `BACKENDS`."""
+    BACKENDS[str(name).strip().lower()] = fn
+
+
+def unregister_web_search_provider(name: str) -> None:
+    BACKENDS.pop(str(name).strip().lower(), None)
+
+
 def pick_backend() -> str:
     forced = (os.environ.get("OMNI_SEARCH_BACKEND") or "").lower()
     if forced in BACKENDS:
@@ -120,7 +132,11 @@ def _web_tools(session: Any) -> Dict[str, ToolDef]:
         execute=execute, prompt_snippet="Search the web", read_only=True)}
 
 
-# ------------------------------------------------------------------------------------- session search
+# ------------------------------------------------------------------------------------- session search (FTS5 + fallback)
+FTS_DB_NAME = "sessions_fts.sqlite"
+_FTS_OPERATORS = frozenset({"AND", "OR", "NOT"})
+
+
 def _text_of(message: Dict[str, Any]) -> str:
     c = message.get("content")
     if isinstance(c, str):
@@ -128,7 +144,240 @@ def _text_of(message: Dict[str, Any]) -> str:
     return " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text")
 
 
-def search_sessions(agent_dir: Path, query: str, limit: int = 8, max_files: int = 400, skip: Optional[str] = None) -> List[Dict[str, Any]]:
+def _tool_meta_of(message: Dict[str, Any]) -> Tuple[str, str]:
+    """Return `(tool_names, tool_args)` extracted from assistant toolCalls or toolResult."""
+    role = message.get("role")
+    if role == "toolResult":
+        tname = str(message.get("toolName") or "").strip()
+        return tname, ""
+    c = message.get("content")
+    if not isinstance(c, list):
+        return "", ""
+    names: List[str] = []
+    args_parts: List[str] = []
+    for b in c:
+        if isinstance(b, dict) and b.get("type") == "toolCall":
+            n = str(b.get("name") or "").strip()
+            if n:
+                names.append(n)
+            raw_args = b.get("arguments")
+            if raw_args:
+                args_parts.append(json.dumps(raw_args, ensure_ascii=False, default=str)[:800])
+    return " ".join(names), " ".join(args_parts)
+
+
+def fts5_available() -> bool:
+    """Return True when the local SQLite build supports FTS5 virtual tables."""
+    try:
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            conn.execute("CREATE VIRTUAL TABLE _fts5_probe USING fts5(x)")
+            return True
+    except sqlite3.Error:
+        return False
+
+
+def _fts_db_path(agent_dir: Path) -> Path:
+    return Path(agent_dir) / FTS_DB_NAME
+
+
+def _open_fts_db(agent_dir: Path) -> sqlite3.Connection:
+    db_path = _fts_db_path(agent_dir)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sessions_meta (
+            path TEXT PRIMARY KEY,
+            session_id TEXT,
+            name TEXT,
+            cwd TEXT,
+            mtime REAL,
+            size INTEGER
+        )
+    """)
+    conn.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+            path UNINDEXED,
+            session_id UNINDEXED,
+            role UNINDEXED,
+            content,
+            tool_names,
+            tool_args,
+            tokenize='unicode61'
+        )
+    """)
+    return conn
+
+
+def _parse_session_rows(path: str, fallback_id: str, fallback_name: str) -> Tuple[str, str, str, List[Tuple[str, str, str, str]]]:
+    """Read a JSONL session file -> `(session_id, name, cwd, [(role, content, tool_names, tool_args), ...])`."""
+    sid, name, cwd = fallback_id, fallback_name, ""
+    rows: List[Tuple[str, str, str, str]] = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            sline = line.strip()
+            if not sline:
+                continue
+            try:
+                e = json.loads(sline)
+            except ValueError:
+                continue
+            etype = e.get("type")
+            if etype == "session":
+                cwd = str(e.get("cwd") or cwd)
+                sid = str(e.get("id") or sid)
+            elif etype == "session_info":
+                if e.get("name"):
+                    name = str(e["name"])
+            elif etype == "message":
+                m = e.get("message") or {}
+                role = m.get("role")
+                if role not in ("user", "assistant", "toolResult"):
+                    continue
+                text = _text_of(m)
+                tnames, targs = _tool_meta_of(m)
+                if text.strip() or tnames or targs:
+                    rows.append((str(role), text, tnames, targs))
+    return sid, name, cwd, rows
+
+
+def sync_session_index(agent_dir: Path, max_files: int = 400) -> Dict[str, int]:
+    """Incrementally sync `<agent-dir>/sessions_fts.sqlite` with session JSONLs by `(mtime, size)`."""
+    from ..session import SessionManager
+    sessions = SessionManager.list_all_sessions(Path(agent_dir))[:max_files]
+    live_paths = {str(info.get("path") or "") for info in sessions if info.get("path")}
+    stats = {"indexed": 0, "skipped": 0, "deleted": 0}
+    with contextlib.closing(_open_fts_db(Path(agent_dir))) as conn:
+        existing = {
+            row["path"]: (row["mtime"], row["size"])
+            for row in conn.execute("SELECT path, mtime, size FROM sessions_meta")
+        }
+        stale = [p for p in existing if p not in live_paths]
+        for p in stale:
+            conn.execute("DELETE FROM messages_fts WHERE path = ?", (p,))
+            conn.execute("DELETE FROM sessions_meta WHERE path = ?", (p,))
+            stats["deleted"] += 1
+
+        for info in sessions:
+            path = str(info.get("path") or "")
+            if not path:
+                continue
+            try:
+                st = os.stat(path)
+                mtime, size = float(st.st_mtime), int(st.st_size)
+            except OSError:
+                continue
+            prev = existing.get(path)
+            if prev is not None and prev[0] == mtime and prev[1] == size:
+                stats["skipped"] += 1
+                continue
+            try:
+                sid, name, cwd, rows = _parse_session_rows(path, str(info.get("id") or ""), str(info.get("name") or ""))
+            except OSError:
+                continue
+            conn.execute("DELETE FROM messages_fts WHERE path = ?", (path,))
+            if rows:
+                conn.executemany(
+                    "INSERT INTO messages_fts (path, session_id, role, content, tool_names, tool_args) VALUES (?, ?, ?, ?, ?, ?)",
+                    [(path, sid, role, content, tnames, targs) for role, content, tnames, targs in rows],
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO sessions_meta (path, session_id, name, cwd, mtime, size) VALUES (?, ?, ?, ?, ?, ?)",
+                (path, sid, name, cwd, mtime, size),
+            )
+            stats["indexed"] += 1
+        conn.commit()
+    return stats
+
+
+def _fts5_match_expr(query: str) -> str:
+    """Turn a user query into a safe FTS5 MATCH string (quoting tokens, keeping AND/OR/NOT)."""
+    tokens = re.findall(r'"[^"]+"|\S+', query)
+    parts: List[str] = []
+    for tok in tokens:
+        up = tok.upper()
+        if up in _FTS_OPERATORS and parts and parts[-1] not in _FTS_OPERATORS:
+            parts.append(up)
+        else:
+            clean = tok.strip('"')
+            if re.search(r"[\w]", clean):
+                parts.append('"' + clean.replace('"', '""') + '"')
+    while parts and parts[-1] in _FTS_OPERATORS:
+        parts.pop()
+    return " ".join(parts)
+
+
+def _make_snippet(role: str, content: str, tool_names: str, tool_args: str, words: List[str]) -> str:
+    body = content or ""
+    if not body.strip() and (tool_names or tool_args):
+        body = f"[tools: {tool_names}] {tool_args}".strip()
+    elif tool_names:
+        body = f"{body} [tools: {tool_names}]"
+    tl = body.lower()
+    idx = 0
+    for w in words:
+        pos = tl.find(w)
+        if pos >= 0:
+            idx = max(0, pos - 80)
+            break
+    return f"{role}: " + re.sub(r"\s+", " ", body[idx:idx + 240]).strip()
+
+
+def _search_sessions_fts5(agent_dir: Path, query: str, limit: int, max_files: int, skip: Optional[str]) -> List[Dict[str, Any]]:
+    expr = _fts5_match_expr(query)
+    if not expr:
+        raise sqlite3.OperationalError("empty FTS5 expression")
+    sync_session_index(agent_dir, max_files=max_files)
+    words = [w.lower() for w in re.findall(r"\S+", query) if w.upper() not in _FTS_OPERATORS]
+    by_path: Dict[str, Dict[str, Any]] = {}
+    with contextlib.closing(_open_fts_db(Path(agent_dir))) as conn:
+        rows = conn.execute(
+            """
+            SELECT f.path, f.session_id, f.role, f.content, f.tool_names, f.tool_args,
+                   bm25(messages_fts) AS score,
+                   m.name, m.cwd, m.mtime
+            FROM messages_fts f
+            JOIN sessions_meta m ON m.path = f.path
+            WHERE messages_fts MATCH ?
+            ORDER BY score ASC, m.mtime DESC
+            LIMIT ?
+            """,
+            (expr, max(50, limit * 16)),
+        ).fetchall()
+    for r in rows:
+        path = str(r["path"] or "")
+        if not path or path == skip:
+            continue
+        entry = by_path.get(path)
+        if entry is None:
+            entry = {
+                "path": path,
+                "id": r["session_id"],
+                "name": r["name"] or "",
+                "cwd": r["cwd"] or "",
+                "mtime": r["mtime"],
+                "matches": 0,
+                "snippets": [],
+                "score": float(r["score"]),
+                "tools": [],
+                "backend": "fts5",
+            }
+            by_path[path] = entry
+        entry["matches"] += 1
+        entry["score"] = min(entry["score"], float(r["score"]))
+        if r["tool_names"]:
+            for tn in str(r["tool_names"]).split():
+                if tn not in entry["tools"]:
+                    entry["tools"].append(tn)
+        if len(entry["snippets"]) < 2:
+            snip = _make_snippet(str(r["role"]), str(r["content"] or ""), str(r["tool_names"] or ""), str(r["tool_args"] or ""), words)
+            if snip not in entry["snippets"]:
+                entry["snippets"].append(snip)
+    hits = sorted(by_path.values(), key=lambda h: (h["score"], -(h.get("mtime") or 0)))
+    return hits[:limit]
+
+
+def _search_sessions_linear(agent_dir: Path, query: str, limit: int = 8, max_files: int = 400, skip: Optional[str] = None) -> List[Dict[str, Any]]:
     from ..session import SessionManager
     words = [w.lower() for w in re.findall(r"\S+", query)]
     if not words:
@@ -138,7 +387,7 @@ def search_sessions(agent_dir: Path, query: str, limit: int = 8, max_files: int 
         path = str(info.get("path") or "")
         if not path or path == skip:
             continue
-        snippets, cwd, name, count = [], "", info.get("name") or "", 0
+        snippets, cwd, name, count, tools_seen = [], "", info.get("name") or "", 0, []
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 for line in f:
@@ -156,24 +405,48 @@ def search_sessions(agent_dir: Path, query: str, limit: int = 8, max_files: int 
                     except ValueError:
                         continue
                     m = e.get("message") if e.get("type") == "message" else None
-                    if not m or m.get("role") not in ("user", "assistant"):
+                    if not m or m.get("role") not in ("user", "assistant", "toolResult"):
                         continue
                     text = _text_of(m)
-                    tl = text.lower()
-                    if not all(w in tl for w in words):
+                    tnames, targs = _tool_meta_of(m)
+                    combined = f"{text} {tnames} {targs}".lower()
+                    if not all(w in combined for w in words):
                         continue
                     count += 1
+                    for tn in tnames.split():
+                        if tn not in tools_seen:
+                            tools_seen.append(tn)
                     if len(snippets) < 2:
-                        i = max(0, tl.find(words[0]) - 80)
-                        snippets.append(f"{m['role']}: " + re.sub(r"\s+", " ", text[i:i + 240]).strip())
+                        snippets.append(_make_snippet(str(m["role"]), text, tnames, targs, words))
         except OSError:
             continue
         if count:
             hits.append({"path": path, "id": info.get("id"), "name": name, "cwd": cwd, "mtime": info.get("mtime"),
-                         "matches": count, "snippets": snippets})
+                         "matches": count, "snippets": snippets, "tools": tools_seen, "backend": "linear"})
         if len(hits) >= limit:
             break
     return hits
+
+
+def search_sessions(
+    agent_dir: Path,
+    query: str,
+    limit: int = 8,
+    max_files: int = 400,
+    skip: Optional[str] = None,
+    *,
+    use_fts: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    words = [w.lower() for w in re.findall(r"\S+", query)]
+    if not words:
+        return []
+    want_fts = fts5_available() if use_fts is None else bool(use_fts and fts5_available())
+    if want_fts:
+        try:
+            return _search_sessions_fts5(Path(agent_dir), query, limit, max_files, skip)
+        except sqlite3.Error:
+            pass
+    return _search_sessions_linear(Path(agent_dir), query, limit, max_files, skip)
 
 
 def format_hits(hits: List[Dict[str, Any]], query: str) -> str:
@@ -216,6 +489,6 @@ def _session_commands(session: Any) -> Dict[str, Any]:
 CAPABILITIES = [
     Capability("web-search", "Web search", "web_search through Tavily, Brave, Exa (with a key) or DuckDuckGo (no key).",
                "Oh My Pi web_search, Hermes web_search", tools=_web_tools),
-    Capability("session-search", "Session search", "Find earlier conversations by text (tool + /search).",
+    Capability("session-search", "Session search", "Find earlier conversations by text (SQLite FTS5 + BM25, /search).",
                "Hermes session_search", tools=_session_tools, commands=_session_commands),
 ]

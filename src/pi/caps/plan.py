@@ -53,8 +53,14 @@ def _gate(session: Any, tool_name: str, args: Dict[str, Any]) -> Optional[str]:
             return None
         return ("Plan mode: this command could change something. Only read-only commands run now (ls, cat, rg, "
                 "git status/log/diff, ...). Present your plan with exit_plan_mode to get approval.")
-    if tool_name == "task" and args.get("read_only"):
-        return None
+    if tool_name == "task":
+        batch = args.get("tasks")
+        if isinstance(batch, list) and batch:
+            if all(isinstance(spec, dict) and spec.get("read_only") for spec in batch):
+                return None
+            return "Plan mode: parallel `task` items must all set `read_only: true` until the plan is approved."
+        if args.get("read_only"):
+            return None
     tool = session.all_tools().get(tool_name)
     if tool is not None and tool.read_only:
         return None

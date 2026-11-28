@@ -67,6 +67,9 @@ OMNI_EXTRAS: List[Tuple[str, str, Optional[str]]] = [
     ("loop", "Run a prompt several times in a row (stops on interrupt or when the reply contains DONE)", "<times> <prompt>"),
     ("commands", "Command sources: pick which extension/prompt/skill a duplicate /command runs, rename prefixes",
      "[list|conflicts|prefer <name> <prefix:name>|prefix <source> <new>|reset]"),
+    ("parity", "Show live 8-harness feature parity & profile token budget report", "[--markdown|--json]"),
+    ("web", "Open the Antigravity-style Web Studio GUI connected live to this session", "[--no-open] [--port N]"),
+    ("bridge", "Manage the live HTTP/SSE/WebSocket Console Bridge for external GUIs", "[start|stop|status|open|panels]"),
 ]
 
 HOTKEYS = [
@@ -855,8 +858,8 @@ class Commands:
             if not new:
                 return
             s = self.s
-            switches = {k: s.profile[k] for k in ("pi_extensions", "omni_plugins_pi", "permission_gate", "mcp", "omni_registry")
-                        if k in s.profile and s.profile.get(k) != s.base_profile.get(k)}
+            switches = {k: v for k, v in s.profile.items()
+                        if k not in ("name", "extends", "capabilities", "_overlay") and v != s.base_profile.get(k)}
             try:
                 path = save_profile(new, s.base_profile["name"], list(s.profile.get("capabilities") or []),
                                     f"Custom: {s.base_profile['name']} with {len(s.caps.enabled)} module(s).", switches)
@@ -882,6 +885,24 @@ class Commands:
         if word == "show":
             from .profiles import describe_profile
             self.port.show("profile", describe_profile(rest or self.s.profile.get("name")))
+            return
+        if word in ("preset", "compose"):
+            from .profiles import HARNESS_PRESETS, compose_profile
+            parts = rest.split()
+            if len(parts) < 2:
+                self.port.notify(
+                    f"Usage: /profile {word} <name> <preset1,preset2,...>\nPresets: {', '.join(HARNESS_PRESETS)}",
+                    "error",
+                )
+                return
+            pname = parts[0]
+            presets = [x.strip() for x in ",".join(parts[1:]).split(",") if x.strip()]
+            try:
+                prof = compose_profile(pname, base=self.s.base_profile.get("name", "lean"), presets=presets, save=True, overwrite=True)
+            except ValueError as e:
+                self.port.notify(str(e), "error")
+                return
+            self.port.notify(f"Composed profile '{prof['name']}' ({len(prof['capabilities'])} modules). Switch with /profile {prof['name']}.", "success")
             return
         name = canonical(args.strip()) if args.strip() else ""
         if not name:
@@ -982,10 +1003,11 @@ class Commands:
                               and json.dumps(v, sort_keys=True) != json.dumps(base_prof.get(k), sort_keys=True)})
                 del before
         if existing:
-            for k in ("description", "skills_budget_chars", "memory", "tracing", "sandbox", "browser", "hooks", "model_roles",
-                      "prompt_append", "tools", "accent"):
-                if k in existing and existing.get(k) != base_prof.get(k):
-                    extra.setdefault(k, existing[k])
+            for k, v in existing.items():
+                if k in ("name", "extends", "capabilities", "_overlay"):
+                    continue
+                if v != base_prof.get(k):
+                    extra.setdefault(k, v)
         desc = extra.pop("description", "") or f"Custom: {base} with {len(chosen)} module(s)."
         try:
             path = save_profile(name, base, chosen, desc, extra, overwrite=edit)
@@ -1001,6 +1023,21 @@ class Commands:
         """List / toggle capabilities. Toggles are saved as the user's overlay and apply to every profile."""
         s = self.s
         parts = args.split()
+        if parts == ["--by-harness"] or parts == ["by-harness"]:
+            from .profiles import capabilities_by_harness
+            rows_by_id = {r["id"]: r for r in s.caps.rows()}
+            lines = [f"Capabilities by harness · profile {s.profile.get('name')}"]
+            for harness, items in capabilities_by_harness().items():
+                lines.append(f"\n[{harness}]")
+                for item in items:
+                    r = rows_by_id.get(item["id"])
+                    if r is None:
+                        continue
+                    mark = "[x]" if r["on"] else "[ ]"
+                    cost = f" (~{r['tokens']} tok)" if r["tokens"] else ""
+                    lines.append(f"  {mark} {r['id']:<19} {r['title']}{cost}")
+            self.port.show("capabilities", lines)
+            return
         if parts:
             cid = parts[0].lower()
             want = {"on": True, "off": False}.get(parts[1].lower()) if len(parts) > 1 else None
@@ -1042,8 +1079,10 @@ class Commands:
         if s.model and not s.auth.has_auth(s.model["provider"]):
             lines.append(f"  {bad} the current model's provider ({s.model['provider']}) has no credentials: /login {s.model['provider']}")
         # modules
+        from .caps import load_builtin
+        caps = load_builtin()
         rows = s.caps.rows()
-        on = [r for r in rows if r["on"] and r["group"] == "feature"]
+        on = [r for r in rows if r["on"] and (r["id"] not in caps or caps[r["id"]].apply is None)]
         total = sum(r["tokens"] for r in rows)
         lines.append(f"{ok} Modules ({len(on)} on, ~{total} tokens per request): {', '.join(r['id'] for r in on) or 'none'}")
         for cid, why in s.caps.problems.items():
@@ -1105,6 +1144,16 @@ class Commands:
 
     def cmd_doctor(self, args: str) -> None:
         self.port.show("doctor", self.doctor_lines())
+
+    def cmd_parity(self, args: str) -> None:
+        from . import parity
+        rep = parity.compute_parity(measure_tokens=True)
+        if "--json" in args:
+            self.port.show("parity", json.dumps(rep, indent=2).splitlines())
+        elif "--markdown" in args or "--md" in args:
+            self.port.show("parity", parity.format_markdown(rep).splitlines())
+        else:
+            self.port.show("parity", parity.format_text(rep).splitlines())
 
     def cmd_plan(self, args: str) -> None:
         s = self.s
@@ -1266,6 +1315,23 @@ class Commands:
                 lines.append("    " + "  ".join("/" + e.name for e in by_src[key]))
         lines += ["", "Rename: /commands prefix <source> <new>   ·   duplicates: /commands conflicts"]
         return lines
+
+    def cmd_web(self, args: str) -> None:
+        from . import console_bridge as cb
+        parts = args.split()
+        no_open = "--no-open" in parts
+        port = 0
+        if "--port" in parts:
+            idx = parts.index("--port")
+            if idx + 1 < len(parts) and parts[idx + 1].isdigit():
+                port = int(parts[idx + 1])
+        bridge = cb.attach_session(self.s, port=port, open_browser=not no_open)
+        self.port.notify(f"Web Studio live at {bridge.url}  (WS: {bridge.ws_url})", "success")
+
+    def cmd_bridge(self, args: str) -> None:
+        from .caps.bridge import _cmd_bridge
+        msg = _cmd_bridge(self.s, args)
+        self.port.show("bridge", msg.splitlines())
 
     def cmd_quit(self, args: str) -> None:
         self.port.quit()

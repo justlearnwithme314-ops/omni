@@ -392,21 +392,61 @@ def cli(argv: List[str], agent_dir: Path, cwd: str) -> int:
     cmd = argv[0]
     rest = argv[1:]
     local = any(a in ("-l", "--local") for a in rest)
-    args = [a for a in rest if a not in ("-l", "--local")]
+    kind_val: Optional[str] = None
+    name_val: Optional[str] = None
+    args: List[str] = []
+    idx = 0
+    while idx < len(rest):
+        a = rest[idx]
+        if a in ("-l", "--local"):
+            idx += 1
+            continue
+        if a == "--kind" and idx + 1 < len(rest):
+            kind_val = rest[idx + 1]
+            idx += 2
+            continue
+        if a == "--name" and idx + 1 < len(rest):
+            name_val = rest[idx + 1]
+            idx += 2
+            continue
+        args.append(a)
+        idx += 1
     if cmd == "install":
         if not args:
-            print("usage: omni install <npm:pkg[@ver] | git:host/path[@ref] | ./path> [-l]")
+            print("usage: omni install <npm:pkg[@ver] | git:host/path[@ref] | github:owner/repo | ./path> [-l] [--kind auto|pi|claude-plugin|claude-marketplace|opencode-plugin|openclaw-plugin|hermes-plugin|skill]")
             return 2
+        from . import universal_installer as univ
         rc = 0
         for raw in args:
-            src = parse_source(raw, cwd)
             try:
-                d = install_source(src, install_root(agent_dir, cwd, local))
-                path = add_to_settings(agent_dir, cwd, src, local)
-                res = package_resources(d)
-                summary = ", ".join(f"{len(v)} {k}" for k, v in res.items() if v) or "no resources found"
-                print(f"✓ installed {raw} ({summary}) → {path}")
-            except PackageError as e:
+                use_univ = False
+                if kind_val and kind_val.lower() != "pi":
+                    use_univ = True
+                elif raw.startswith("github:") or univ._parse_github_spec(raw) is not None or ("@" in raw and "/" not in raw and not raw.startswith(("npm:", "git:", "git@", "http://", "https://")) and not Path(raw).exists()):
+                    use_univ = True
+                else:
+                    probe_src = parse_source(raw, cwd)
+                    if probe_src.kind == "local" and Path(probe_src.path).exists():
+                        if univ.detect_package_kind(Path(probe_src.path)) != "pi":
+                            use_univ = True
+                if use_univ:
+                    r = univ.install_universal(raw, agent_dir, cwd, local=local, kind=kind_val or "auto", plugin_name=name_val)
+                    print(f"✓ installed {r['kind']} '{r['name']}' -> {r['path']}")
+                    continue
+
+                src = parse_source(raw, cwd)
+                root = install_root(agent_dir, cwd, local)
+                d = install_source(src, root)
+                detected = univ.detect_package_kind(d)
+                if detected != "pi" and kind_val != "pi":
+                    r = univ.install_universal(str(d), agent_dir, cwd, local=local, kind=detected, plugin_name=name_val)
+                    print(f"✓ installed {r['kind']} '{r['name']}' (from {raw}) -> {r['path']}")
+                else:
+                    path = add_to_settings(agent_dir, cwd, src, local)
+                    res = package_resources(d)
+                    summary = ", ".join(f"{len(v)} {k}" for k, v in res.items() if v) or "no resources found"
+                    print(f"✓ installed {raw} ({summary}) → {path}")
+            except (PackageError, univ.UniversalInstallError) as e:
                 print(f"✗ {raw}: {e}")
                 rc = 1
         return rc

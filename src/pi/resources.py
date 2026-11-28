@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 CONFIG_DIR = ".pi"
-CONTEXT_CANDIDATES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]
+CONTEXT_CANDIDATES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.local.md", "CLAUDE.MD"]
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "defaultThinkingLevel": "medium",
@@ -153,7 +153,7 @@ def load_context_file_from_dir(d: Path) -> Optional[Dict[str, str]]:
     return None
 
 
-def load_context_files(cwd: str, agent: Path) -> List[Dict[str, str]]:
+def load_context_files(cwd: str, agent: Path, include_identity: bool = False) -> List[Dict[str, str]]:
     files: List[Dict[str, str]] = []
     seen = set()
     g = load_context_file_from_dir(Path(agent))
@@ -170,7 +170,17 @@ def load_context_files(cwd: str, agent: Path) -> List[Dict[str, str]]:
         if cur.parent == cur:
             break
         cur = cur.parent
-    return files + ancestors
+    out = files + ancestors
+    if include_identity:
+        try:
+            from .caps.skills import load_identity_files
+            for item in load_identity_files(cwd, agent):
+                if item.get("path") and item["path"] not in seen:
+                    seen.add(item["path"])
+                    out.append({"path": item["path"], "content": item["content"]})
+        except Exception:
+            pass
+    return out
 
 
 def load_system_md(cwd: str, agent: Path, trusted: bool, name: str) -> Optional[str]:
@@ -321,6 +331,7 @@ class PromptTemplate:
     file_path: str
     argument_hint: Optional[str] = None
     source: str = "user"
+    frontmatter: Dict[str, Any] = field(default_factory=dict)
 
 
 def discover_templates(cwd: str, agent: Path, trusted: bool, extra: List[str],
@@ -342,7 +353,7 @@ def discover_templates(cwd: str, agent: Path, trusted: bool, extra: List[str],
             desc = fm.get("description") or next((l.strip() for l in body.splitlines() if l.strip()), "")
             if shadowed is not None and p.stem in out and out[p.stem].file_path != str(p):
                 shadowed.append(out[p.stem])
-            out[p.stem] = PromptTemplate(p.stem, str(desc)[:200], body, str(p), fm.get("argument-hint"), source)
+            out[p.stem] = PromptTemplate(p.stem, str(desc)[:200], body, str(p), fm.get("argument-hint"), source, dict(fm))
     return list(out.values())
 
 

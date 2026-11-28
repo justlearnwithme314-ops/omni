@@ -39,6 +39,8 @@ def session_cost(session: Any) -> float:
     for e in session.sessions.get_branch():
         if e.get("type") == "message" and e["message"].get("role") == "assistant":
             total += float(((e["message"].get("usage") or {}).get("cost") or {}).get("total") or 0.0)
+        elif e.get("type") == "custom" and e.get("customType") == "subagent-usage":
+            total += float(((e.get("data") or {}).get("usage") or {}).get("cost") or 0.0)
     return total
 
 

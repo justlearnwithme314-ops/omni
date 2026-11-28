@@ -99,22 +99,57 @@ def shared_memory(parent: Any) -> str:
     return ("\n\nShared memory (read-only; what the main agent knows about the user and the project):\n" + text[:4000]) if text else ""
 
 
+def _gate_lock(parent: Any):
+    import threading
+    lock = getattr(parent, "_subagent_lock", None)
+    if lock is None:
+        lock = parent._subagent_lock = threading.Lock()
+    return lock
+
+
+class _ParentGateBridge:
+    """Enforces both legacy gate and parent capability gates (approvals, budget, etc.) on subagent tool calls."""
+
+    def __init__(self, parent: Any):
+        self.parent = parent
+        self.lock = _gate_lock(parent)
+
+    def check(self, tool_name: str, args: Dict[str, Any]):
+        with self.lock:
+            if hasattr(self.parent, "caps") and self.parent.caps is not None:
+                why = self.parent.caps.gate(tool_name, args)
+                if why:
+                    return False, why
+            if getattr(self.parent, "gate", None) is not None:
+                return self.parent.gate.check(tool_name, args)
+            return True, None
+
+
 def run_subagent(parent: Any, prompt: str, read_only: bool, signal: Any = None, on_update: Any = None,
-                 agent: Optional[Dict[str, Any]] = None, model_choice: str = "") -> Dict[str, Any]:
+                 agent: Optional[Dict[str, Any]] = None, model_choice: str = "",
+                 parent_span_id: Optional[str] = None, isolation: str = "") -> Dict[str, Any]:
+    from contextlib import nullcontext
     from ..agent import AgentSession, SessionOptions
     from ..ai.models import model_key
     from ..modes import HeadlessUI
     if parent.model is None:
         raise ToolError("no model selected")
+    child_cwd = parent.cwd
+    created_wt: Optional[Dict[str, Any]] = None
+    if str(isolation or "").strip().lower() == "worktree":
+        from .worktree import create_worktree
+        created_wt = create_worktree(parent.agent_dir, parent.cwd)
+        child_cwd = created_wt["path"]
     tools = READ_ONLY_TOOLS if read_only else WORK_TOOLS
-    model, system = model_key(parent.model), SUBAGENT_PROMPT
+    base_model = parent.direct_model() if parent.model.get("virtual") and hasattr(parent, "direct_model") else parent.model
+    model, system = model_key(base_model), SUBAGENT_PROMPT
     if agent:
         if agent.get("tools"):
             tools = [t for t in agent["tools"] if not read_only or t in READ_ONLY_TOOLS] or READ_ONLY_TOOLS
         wanted = agent.get("model")
         if wanted and wanted != "inherit":
-            m = parent.registry.resolve(wanted)
-            if m and parent.auth.has_auth(m["provider"]):
+            m = resolve_model_choice(parent, wanted)
+            if m:
                 model = model_key(m)
         system = SUBAGENT_PROMPT + "\n\n" + agent["prompt"]
     if model_choice:  # an explicit choice for this call beats the agent file
@@ -124,13 +159,37 @@ def run_subagent(parent: Any, prompt: str, read_only: bool, signal: Any = None, 
                             f"{', '.join(sorted(model_roles(parent))) or '(none configured)'}")
         model = model_key(picked)
     opts = SessionOptions(
-        cwd=parent.cwd, model=model, thinking=parent.thinking_level, mode="print",
+        cwd=child_cwd, model=model, thinking=parent.thinking_level, mode="print",
         tools=",".join(tools), no_session=True, no_extensions=True, no_mcp=True,
         no_prompt_templates=True, approve=parent.trusted, agent_dir=str(parent.agent_dir), profile="core",
         capabilities=[], append_system_prompt=system + shared_memory(parent))
     child = AgentSession(opts, ui=HeadlessUI())
+    if getattr(parent.auth, "runtime", None):
+        child.auth.runtime.update(parent.auth.runtime)
+    if getattr(parent.registry, "extension_providers", None):
+        child.registry.extension_providers.update(parent.registry.extension_providers)
+        child.registry.reload()
+    if "skills_budget_chars" in parent.profile:
+        child.profile["skills_budget_chars"] = parent.profile["skills_budget_chars"]
     child.start()
-    child.gate = parent.gate  # the parent's permission gate also guards the subagent
+    if hasattr(parent, "caps") and parent.caps is not None:
+        if parent.caps.is_enabled("sandbox") and "bash" in child.builtin_tools and "bash" in parent.caps.tools:
+            child.builtin_tools["bash"] = parent.caps.tools["bash"]
+            child._init_tools()
+        if parent.caps.is_enabled("secrets"):
+            orig_after = child.caps.after_tool
+
+            def _after_with_secrets(tool_name: str, args: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+                out = orig_after(tool_name, args, result)
+                try:
+                    from . import output as _out
+                    red = _out._secrets_after(parent, tool_name, args, out)
+                    return red if isinstance(red, dict) and red.get("content") is not None else out
+                except Exception:
+                    return out
+
+            child.caps.after_tool = _after_with_secrets
+    child.gate = _ParentGateBridge(parent)
     steps: List[str] = []
 
     def watch(ev: Dict[str, Any]) -> None:
@@ -141,28 +200,73 @@ def run_subagent(parent: Any, prompt: str, read_only: bool, signal: Any = None, 
             on_update({"content": [{"type": "text", "text": "\n".join(steps[-8:])}], "details": {"steps": len(steps)}})
     child.subscribe(watch)
     remove = signal.add_listener(child.abort) if signal is not None and hasattr(signal, "add_listener") else (lambda: None)
-    try:
-        child.prompt(prompt, source="subagent")
-    finally:
-        remove()
-    messages = [e["message"] for e in child.sessions.entries if e.get("type") == "message"]
-    last = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
-    usage = {"input": 0, "output": 0, "cost": 0.0}
-    for m in messages:
-        u = m.get("usage") or {}
-        usage["input"] += (u.get("input") or 0) + (u.get("cacheRead") or 0)
-        usage["output"] += u.get("output") or 0
-        usage["cost"] += (u.get("cost") or {}).get("total") or 0.0
-    if last is None:
-        raise ToolError("the subagent produced no response")
-    text = "".join(b.get("text", "") for b in last.get("content") or [] if b.get("type") == "text").strip()
-    if last.get("stopReason") in ("error", "aborted"):
-        raise ToolError(f"subagent {last.get('stopReason')}: {last.get('errorMessage') or text or 'no details'}")
-    return {"text": text, "usage": usage, "toolCalls": len(steps), "turns": sum(1 for m in messages if m.get("role") == "assistant")}
+
+    span_ctx = nullcontext(None)
+    tracing_mod = None
+    if hasattr(parent, "caps") and parent.caps is not None and parent.caps.is_enabled("tracing"):
+        try:
+            from . import tracing as _tr
+            tr_obj = _tr.tracer_of(parent)
+            if tr_obj is not None and tr_obj.current is not None:
+                tracing_mod = _tr
+                agent_name = str(agent.get("path", "")).replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".md") if agent else ""
+                label = f"subagent:{agent_name}" if agent_name else "subagent"
+                span_ctx = _tr.child_span(
+                    parent, label, obs_type="AGENT",
+                    metadata={"model": model, "read_only": read_only},
+                    input_data=prompt,
+                    parent_span_id=parent_span_id or _tr.get_active_span_id(parent),
+                )
+        except Exception:
+            tracing_mod = None
+
+    with span_ctx as span:
+        unsub_trace = (
+            tracing_mod.attach_child_session(parent, child, parent_span_id=span["id"])
+            if tracing_mod is not None and span is not None else (lambda: None)
+        )
+        try:
+            child.prompt(prompt, source="subagent")
+        finally:
+            try:
+                unsub_trace()
+            except Exception:
+                pass
+            remove()
+            try:
+                child.shutdown()
+            except Exception:
+                pass
+        messages = [e["message"] for e in child.sessions.entries if e.get("type") == "message"]
+        last = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
+        usage = {"input": 0, "output": 0, "cost": 0.0}
+        for m in messages:
+            u = m.get("usage") or {}
+            usage["input"] += (u.get("input") or 0) + (u.get("cacheRead") or 0)
+            usage["output"] += u.get("output") or 0
+            usage["cost"] += (u.get("cost") or {}).get("total") or 0.0
+        turns = sum(1 for m in messages if m.get("role") == "assistant")
+        if hasattr(parent, "sessions") and (usage["input"] or usage["output"] or usage["cost"] or steps):
+            with _gate_lock(parent):
+                parent.sessions.append_custom("subagent-usage", {"usage": dict(usage), "toolCalls": len(steps), "turns": turns})
+        if last is None:
+            raise ToolError("the subagent produced no response")
+        text = "".join(b.get("text", "") for b in last.get("content") or [] if b.get("type") == "text").strip()
+        if span is not None and tracing_mod is not None:
+            try:
+                tr_obj = tracing_mod.tracer_of(parent)
+                if tr_obj is not None:
+                    span["output"] = tr_obj.clip(text)
+            except Exception:
+                pass
+        if last.get("stopReason") in ("error", "aborted"):
+            raise ToolError(f"subagent {last.get('stopReason')}: {last.get('errorMessage') or text or 'no details'}")
+        return {"text": text, "usage": usage, "toolCalls": len(steps), "turns": turns,
+                **({"worktree": created_wt} if created_wt else {})}
 
 
 def _tools(session: Any) -> Dict[str, ToolDef]:
-    def one(spec: Dict[str, Any], signal: Any, on_update: Any) -> Dict[str, Any]:
+    def one(spec: Dict[str, Any], signal: Any, on_update: Any, parent_span_id: Optional[str] = None) -> Dict[str, Any]:
         prompt = str(spec.get("prompt") or "").strip()
         if not prompt:
             raise ToolError("prompt is required: a complete, self-contained description of the task")
@@ -172,25 +276,37 @@ def _tools(session: Any) -> Dict[str, ToolDef]:
             agent = agents.get(str(spec["agent"]).strip().lower())
             if agent is None:
                 raise ToolError(f"unknown agent '{spec['agent']}'. Available: {', '.join(sorted(agents)) or '(none defined)'}")
-        return run_subagent(session, prompt, bool(spec.get("read_only")), signal, on_update, agent, str(spec.get("model") or ""))
+        return run_subagent(session, prompt, bool(spec.get("read_only")), signal, on_update, agent,
+                            str(spec.get("model") or ""), parent_span_id=parent_span_id,
+                            isolation=str(spec.get("isolation") or ""))
 
     def execute(_id, p, signal=None, on_update=None, ctx=None):
+        parent_span_id = None
+        if hasattr(session, "caps") and session.caps is not None and session.caps.is_enabled("tracing"):
+            try:
+                from . import tracing as _tr
+                parent_span_id = _tr.get_active_span_id(session)
+            except Exception:
+                pass
         batch = p.get("tasks")
         if isinstance(batch, list) and batch:  # independent subtasks side by side (Oh My Pi task batches, Hermes delegation)
             if len(batch) > MAX_PARALLEL_TASKS:
                 raise ToolError(f"at most {MAX_PARALLEL_TASKS} tasks per call")
             from concurrent.futures import ThreadPoolExecutor
+            import threading
             done: List[str] = []
+            batch_lock = threading.Lock()
 
             def run_one(item: Any) -> Dict[str, Any]:
                 i, spec = item
                 try:
-                    r = one(spec if isinstance(spec, dict) else {}, signal, None)
+                    r = one(spec if isinstance(spec, dict) else {}, signal, None, parent_span_id=parent_span_id)
                 except ToolError as e:
                     r = {"text": f"FAILED: {e}", "usage": {"input": 0, "output": 0, "cost": 0.0}, "toolCalls": 0, "turns": 0, "failed": True}
-                done.append(str(i + 1))
-                if on_update:
-                    on_update({"content": [{"type": "text", "text": f"finished {len(done)}/{len(batch)}: task {', '.join(sorted(done))}"}]})
+                with batch_lock:
+                    done.append(str(i + 1))
+                    if on_update:
+                        on_update({"content": [{"type": "text", "text": f"finished {len(done)}/{len(batch)}: task {', '.join(sorted(done))}"}]})
                 return r
             with ThreadPoolExecutor(max_workers=min(4, len(batch)), thread_name_prefix="omni-subagent") as pool:
                 results = list(pool.map(run_one, enumerate(batch)))
@@ -206,7 +322,7 @@ def _tools(session: Any) -> Dict[str, ToolDef]:
             return text_result("\n\n".join(parts), {"tasks": len(batch), "failed": failed,
                                                     "toolCalls": sum(r["toolCalls"] for r in results),
                                                     "cost": round(sum(r["usage"]["cost"] for r in results), 6)}, failed == len(batch))
-        r = one(p, signal, on_update)
+        r = one(p, signal, on_update, parent_span_id=parent_span_id)
         text = r["text"] or "(the subagent finished without a written report)"
         if len(text) > MAX_REPORT_CHARS:
             text = text[:MAX_REPORT_CHARS] + f"\n\n[report truncated: {len(r['text']) - MAX_REPORT_CHARS} more characters]"
@@ -232,6 +348,7 @@ def _tools(session: Any) -> Dict[str, ToolDef]:
             "prompt": {"type": "string"}, "read_only": {"type": "boolean"},
             "agent": {"type": "string", "description": "name of a defined agent (optional)"},
             "model": {"type": "string", "description": "model role or id for this subagent (optional)"},
+            "isolation": {"type": "string", "enum": ["", "worktree"], "description": "optional 'worktree' to run subagent in an isolated git worktree"},
             "tasks": {"type": "array", "description": "instead of one prompt: up to 6 independent tasks run in parallel, "
                       "each {prompt, description?, read_only?, agent?, model?}",
                       "items": {"type": "object", "properties": {"prompt": {"type": "string"}, "description": {"type": "string"},

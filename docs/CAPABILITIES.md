@@ -1,33 +1,41 @@
 # Capabilities and profiles
 
-Omni is built from **capabilities**: self-contained modules that load only when a profile or you switch them on.
-The barebones `core` profile loads none of them; `full` loads all. Everything in between is a list in a JSON file.
+Omni is built from **capabilities**: self-contained modules (76 built-in across harnesses) that load only when a profile or you switch them on.
+The barebones `core` profile loads none of them; `full` and `enterprise` enable the broadest sets. Profiles support JSON or YAML (`.json`, `.yaml`, `.yml`), `extends` inheritance, `+id` / `-id` capability lists, harness presets (`omni profile compose`), and global or per-profile overlays (`omni toggle <id> on|off [--profile NAME]`).
 
 ## Profiles
 
-| Profile | Extends | Adds | Alias (inspiration) |
+| Profile | Extends | Adds / Purpose | Alias (inspiration) |
 |---|---|---|---|
 | `core` | – | 4 tools (`read bash edit write`), extensions, skills, prompt templates | `pi`, `minimal` |
 | `lean` | core | `grep find ls` | |
-| `coder` | lean | `todo`, `task`, `ask`, `fetch`, `checkpoint`, `plan`, `ast` | `omp` |
-| `assistant` | lean | `todo`, `memory`, `task`, `ask`, `fetch`, `skills-universal`, `skill-authoring` | `hermes` |
-| `balanced` | lean | `todo`, `ask`, `fetch` + MCP registry, Hermes plugins, Omni tools, permission gate | |
-| `autonomous` | balanced | `task`, `memory`, `skills-universal`, `checkpoint` + OpenClaw plugins | `openclaw` |
-| `full` | autonomous | `skill-authoring`, `plan`, `ast` | |
+| `coder` | lean | Coding workhorse: `todo`, `task`, `ask`, `fetch`, `checkpoint`, `plan`, `ast`, `hashline`, `lsp`, `code-exec`, `code-nav`, `web-search`, `github`, `model-roles`, `omp-tools` | `omp` |
+| `assistant` | lean | Long-lived assistant: persistent `memory`, `memory-archive`, `memory-reflect`, `skill-authoring`, `skill-curator`, `skills-universal`, `toolsets`, `todo`, `task`, `ask`, `fetch` | `hermes` |
+| `balanced` | lean | Everyday work: `todo`, `ask`, `fetch`, search, diagnostics, approvals, Hermes plugins, Omni tools | |
+| `autonomous` | balanced | Hands-off multi-step work: balanced + subagents, memory, shared skills, OpenClaw plugins, nodes, scheduler, durable | `openclaw` |
+| `full` | autonomous | Everything on: autonomous + skill authoring, `opencode-compat`, `opencode-snapshot`, `prompt-registry`, `mnemopi`, `toolsets`, `omp-tools`, `model-roles`, `skill-curator` | |
+| `evolve` | autonomous | Autonomous plus self-evolution (`self-evolve`, trajectory & GEPA optimization) | |
+| `opencode` | lean | OpenCode workflow: glob permissions, `doom_loop` guard, `apply_patch`, `batch`, shadow snapshots (`/undo` / `/redo`), formatters, LSP and plan mode | |
+| `enterprise` | full | Full harness plus Langfuse v4 OTLP tracing, versioned `prompt-registry`, and enhanced Temporal retry defaults | |
 
-The old names keep working everywhere (`omni pi`, `--profile hermes`, `/profile omp`).
+The old aliases keep working everywhere (`omni pi`, `--profile hermes`, `/profile omp`, `--profile openclaw`). User-created profiles live in `~/.omni/profiles/*.{json,yaml,yml}` and can be generated with `omni profile compose --harnesses ...`.
 
-Measured context cost per request (system prompt + tool schemas, estimated at 4 characters per token, no
-extensions or MCP servers loaded):
+Measured context cost per request (`python -m src.pi.parity --markdown`, estimated system prompt + tool schemas, no external extensions or MCP servers loaded):
 
-| Profile | Tools | Prompt | Tool schemas | Total |
-|---|---|---|---|---|
-| `core` | 4 | ~260 | ~700 | **~1,000** |
-| `lean` | 7 | ~290 | ~1,240 | ~1,500 |
-| `coder` | 14 | ~450 | ~1,930 | ~2,400 |
-| `full` | 25 | ~1,500 | ~3,100 | ~4,600 |
+| Profile | Tools | Capabilities | Total tokens |
+|---|---:|---:|---:|
+| `core` | 4 | 0 | **972** |
+| `lean` | 7 | 0 | 1,529 |
+| `opencode` | 16 | 12 | 3,160 |
+| `balanced` | 25 | 23 | 4,303 |
+| `coder` | 25 | 30 | 4,884 |
+| `assistant` | 31 | 39 | 5,615 |
+| `evolve` | 37 | 36 | 6,541 |
+| `autonomous` | 37 | 36 | 6,542 |
+| `full` | 48 | 51 | 8,696 |
+| `enterprise` | 49 | 52 | 9,000 |
 
-`/capabilities` shows the live number for your setup, per module.
+`/capabilities [--by-harness]` and `omni parity --markdown` report live numbers, per-module costs, and conformance checks for your setup.
 
 ## Capabilities
 
@@ -48,6 +56,7 @@ Features (native modules, `src/pi/caps/`):
 | `web-search` | `web_search` | Titles, URLs and snippets through Tavily, Brave or Exa (with a key) or DuckDuckGo (no key) | Oh My Pi, Hermes | ~70 |
 | `session-search` | `session_search`, `/search` | Find earlier conversations by text, across all projects | Hermes `session_search` | ~80 |
 | `hashline` | replaces `read`, `edit` | `read` shows `[path#TAG]` + numbered lines; `edit` takes line-addressed patches (`PUT 3.=5:` + `+rows`). Opt-in: in no built-in profile | Oh My Pi hashline mode | ~480 (replaces ~390) |
+| `snapcompact` | – | Deterministic, zero-LLM compaction: archives discarded turns verbatim (`¶user:`/`¶ai:`/`¶call:` + paired `<out>…</out>`, grouped `FILES` tree, head+tail truncation, data-URL elision) with verbatim text edges and bitmap PNG frames for long middles. Opt-in: in no built-in profile | Oh My Pi snapcompact | 0 |
 
 Hosts for other people's code (also capabilities):
 
@@ -334,17 +343,49 @@ Add `"hello"` to `_BUILTIN_MODULES` in `src/pi/caps/__init__.py` (or call `caps.
 Python). A capability may provide `tools`, a `prompt` section, `skill_roots`, a `skill_filter`, and an `available`
 check, `commands`, an `after_tool` and `on_prompt` hook, an `unload`, a `gate` (block a tool call with a reason; plan mode uses it) and a `live_prompt` (re-read every request); a module that raises while loading is reported in `/capabilities` and skipped.
 
-## Status against the four harnesses
+## Wave 1 & Wave 2 Harness Integrations
 
-Done means covered by an offline test in `tests/`.
+Additional built-in capabilities added beyond the initial table above (76 total across `_BUILTIN_MODULES`; inspect live groupings with `omni capabilities --by-harness`):
 
-| Area | Done | Not done yet |
+| id | Origin | Summary |
 |---|---|---|
-| **Pi** | core loop, 7 tools, sessions, TUI, extensions host, MCP, packages, codemode, OAuth sign-ins (see `PI_PROFILE.md`) | sixel images |
-| **Oh My Pi** | extensions load through the same host; `todo`, `task`, `ask`, `fetch`, `checkpoint` / `rewind`, plan mode, `ast_grep` / `ast_edit` (via the CLI), hashline edits (ranges, inserts, cut/paste registers, create / delete / move), `web_search`, named agents for `task`; OAuth flows ported | hashline syntax-block ops (`N*`), `lsp`, `github`, `eval`, model roles, TTSR, snapcompact, the remaining slash commands, its extra extension API |
-| **Hermes** | `memory` (file-compatible), `todo`, `delegate_task` equivalent, `skill_manage`, `session_search`, `web_search`, skill gating by `platforms`; plugin host with tools, commands, prompt sections and the eight core hooks | the other plugin kinds (memory providers, context engines, platforms, image / video generation), streaming and API-request hooks, messaging platforms, cron delivery to chat channels, self-evolution job |
-| **OpenClaw** | skills with `metadata.openclaw` gating; plugins through the legacy adapter | the rest of the plugin SDK (channel, provider and service plugins), more gateway channels, exec approvals, nodes, ACP |
+| `opencode-compat` | OpenCode | JSONC config loader (`opencode.json[c]`), glob permissions + `external_directory` + `doom_loop`, `apply_patch`, `batch`, built-in auto-formatters, `.opencode/` agent discovery, plan allowlist |
+| `opencode-snapshot` | OpenCode | Git-independent shadow workspace snapshots (`/undo`, `/redo`, `/init`) |
+| `prompt-registry` | Langfuse | Versioned prompt registry (`create`, `compile`, `diff`, environment labels, remote Langfuse sync) alongside Langfuse v4 OTLP/HTTP tracing, `child_span`, multi-tier pricing, LLM-judge evals, and HTML waterfall dashboard (`usage.py`) |
+| `model-roles` | Oh My Pi | 16 typed model role assignments (`/fast`, `/slow`, `/modelpreset`, `@role` syntax) |
+| `omp-tools` | Oh My Pi | `think`, `security_scan`, and stateful Python/JS execution kernel extensions (`code_exec`) |
+| `mnemopi` | Oh My Pi | Local episodic vector memory store with recall/ingest commands |
+| `skill-curator` | Hermes | Automated skill extraction, deduplication, and quality scoring over session logs |
+| `toolsets` | Hermes | Composable named toolsets with dynamic enable/disable and profile inheritance |
+| `repo-map` | Aider | Compact AST/regex structural symbol map (`repo_map` tool & `/map`) ranked by relevance and token budget |
+| `auto-verify` | Aider | Post-edit lint/test verification loop (`after_tool` + `/verify`) |
+| `worktree` | Claude Code, Codex | Isolated git worktree lifecycle management (`worktree` tool, `/worktree`, and `task(isolation="worktree")`) |
+| `console-bridge` | Pi web-ui, OpenClaw | Bidirectional HTTP/SSE/RFC-6455 WebSocket Console Bridge (`console_bridge.py`, `gui_panel`, `/bridge`, `/web`) connecting terminal sessions to Antigravity Web Studio & custom external GUIs |
 
-The order for the remaining work is in `INTEGRATION_PLAN.md` (phases 3-5).
+Plus engine/protocol upgrades across core subsystems:
+- **Pi & Studio**: optional `powershell` tool (`tools/powershell.py`), pluggable `*Operations` interfaces & `LocalOperations` (`tools/operations.py`), full lifecycle events & `resources_discover`, `omni import`, Antigravity-style single-page Web Studio (`omni web`, `omni ui`, `/web`, `omni web --attach`) + separate Node extension `plugins/pi/omni-bridge`, and bundled reference skills `skills/skill-generator` & `skills/mcp-generator`.
+- **Universal Plugin & Skill Installer**: `omni install`, `omni plugin install|list|remove|marketplace add|list|remove`, and `omni skill install|list|remove` (`universal_installer.py`) auto-detect and install Claude Code plugins/marketplaces, OpenCode plugins, OpenClaw plugins, Hermes plugins, multi-skill repos, and Pi packages from npm, git, `github:owner/repo`, or local paths.
+- **Claude Code Deep Parity**: all 11 hook events (`PostToolUseFailure`, `PreCompact`, `SessionEnd`, `SubagentStop`, `Notification`, `PermissionRequest`, etc.), `CLAUDE.local.md`, `${CLAUDE_PLUGIN_ROOT}` expansion in `.mcp.json`, and `allowed-tools` / inline `` !`cmd` `` command expansion.
+- **OpenClaw**: deep `api.runtime` proxy, 18 `register*` handlers, 43 lifecycle hooks, SQLite durable ingress queue & routing bindings, WebSocket control plane & reverse-WS nodes, `command-dispatch` skills, `SOUL.md`/`IDENTITY.md` injection, diagnostic `omni trajectory`.
+- **Hermes**: 46/46 `VALID_HOOKS` + middleware + `PluginContext`, SQLite FTS5 `session_search`, iterative DSPy/GEPA self-evolution + rubric judge (`evolve.py`), turn-level `/moa`, extended ACP/MCP servers.
+- **Temporal**: `durable_engine.py` typed event history, `RetryPolicy`, heartbeats/timeouts, targeted signals/queries/validated updates, durable timers, cancellation scopes + `shielded()`, `ContinueAsNew`, `patched()`, OS cross-process scheduler lock, 6 overlap policies + backfill/jitter/timezone, optional `temporalio` backend (`temporal_backend.py`).
+- **Daytona**: `sandbox_backends.py` with `LocalContainerBackend` (hardened flags), `WorktreeBackend`, `DaytonaApiBackend`, declarative `Image` builder, `SnapshotRegistry`, `VolumeService`, CIDR/domain `NetworkPolicy` + `EgressProxyServer`, and `SandboxFS`/`SandboxGit`/`SandboxProcess`/`CodeInterpreter`/`SandboxLSP`.
 
-Beyond the four: shell hooks and named agents follow Claude Code's formats, so its hook scripts and `.claude/agents` files can be reused.
+Key CLI entry points: `omni web [--attach]`, `omni ui`, `omni bridge`, `omni plugin ...`, `omni skill ...`, `omni install`, `omni parity [--markdown]`, `omni serve` / `omni attach`, `omni profile compose`, `omni toggle <id> --profile NAME`, `omni capabilities --by-harness`, `omni node connect|discover`, `omni trajectory`, `omni import <source>`, `omni eval compare`.
+
+## Live parity across the eight harnesses
+
+`python -m src.pi.parity --markdown` verifies **46/46 (100.0%)** checks across all 8 harnesses (76 built-in capabilities, 42 built-in + 66 capability slash commands, 7 core tools + optional `powershell`, 10 profiles):
+
+| Harness | Live Checks | Highlights |
+|---|---:|---|
+| **Pi** | 7/7 (100.0%) | Core loop, 7+`powershell` tools, `*Operations`, JSONL v3 tree, TUI, Node ESM extension host, MCP + codemode + `tool_search`, packages, OAuth, RPC/Print/JSON modes |
+| **Oh My Pi** | 6/6 (100.0%) | 20 core + 3 Wave-2 modules (`model-roles`, `omp-tools`, `mnemopi`), ExtensionAPI/UI/25-event OMP delta, `hashline` (`N*`), `snapcompact`, mid-stream TTSR, Sixel images, foreign importers |
+| **OpenClaw** | 7/7 (100.0%) | 10 feature modules + `openclaw-plugins`, deep runtime proxy, `openclaw-sdk.mjs`, 18 `register*` APIs, 43 hooks, SQLite gateway + channels, nodes, `trajectory` |
+| **OpenCode** | 6/6 (100.0%) | `opencode-compat` + `opencode-snapshot`, JSONC config merge, permissions/`doom_loop`/`apply_patch`/`batch`/5 formatters, `OpenCodeServer` (`omni serve`/`attach`), 9 JS/TS hooks, `opencode` profile |
+| **Hermes** | 5/5 (100.0%) | 12 core + 2 Wave-2 modules (`skill-curator`, `toolsets`), 46/46 `SUPPORTED_HOOKS`, platform bridge, GEPA `evolve.py`, `/moa`, FTS5 `session_search`, ACP/MCP servers |
+| **Temporal** | 5/5 (100.0%) | `durable` + `scheduler` + `budget`, `LocalDurableEngine` + `TemporalBackend`, signals/queries/updates/timers/scopes/`ContinueAsNew`/`patched`, 6 scheduler overlap policies + backfill/timezone |
+| **Daytona** | 5/5 (100.0%) | `sandbox` + `LocalContainer`/`Worktree`/`DaytonaApi` backends, `Image`/`SnapshotRegistry`/`VolumeService`, `NetworkPolicy` + egress proxy, FS/Git/Process/CodeInterpreter/LSP |
+| **Langfuse** | 5/5 (100.0%) | `tracing` + `prompt-registry`, v4 OTLP/HTTP + `child_span` + media + Score Configs, `prompts_registry`, datasets + `llm_judge` + `compare_runs`, multi-tier pricing & interactive HTML waterfall |
+
+Beyond the eight: shell hooks and named agents follow Claude Code's formats, so its hook scripts and `.claude/agents` files can be reused.

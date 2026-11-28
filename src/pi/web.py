@@ -259,9 +259,11 @@ def translate(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 class WebApp:
-    def __init__(self, session: Any, hub: Hub, token: str):
+    def __init__(self, session: Any, hub: Hub, token: str, panels: Any = None):
         from .commands import Commands
+        from .console_bridge import PanelRegistry
         self.session, self.hub, self.token = session, hub, token
+        self.panels = panels if panels is not None else PanelRegistry(hub)
         self.commands = Commands(session, WebPort(hub))
         self.worker_lock = threading.Lock()
         session.subscribe(self._on_event)
@@ -373,7 +375,9 @@ class WebApp:
             return []
 
 
-def make_handler(app: WebApp) -> type:
+def make_handler(app: WebApp, bridge: Any = None) -> type:
+    from . import web_studio as studio
+
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -399,6 +403,14 @@ def make_handler(app: WebApp) -> type:
             host = (self.headers.get("Host") or "").split(":")[0]
             return secrets.compare_digest(given, app.token) and host in ("127.0.0.1", "localhost", "[::1]", app_host(self))
 
+        def _drain_body(self) -> None:
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if 0 < n <= MAX_BODY:
+                    self.rfile.read(n)
+            except Exception:
+                pass
+
         def do_GET(self) -> None:  # noqa: N802
             u = urlparse(self.path)
             q = parse_qs(u.query)
@@ -416,6 +428,23 @@ def make_handler(app: WebApp) -> type:
                 return self._json(200, {"sessions": app.sessions()})
             if u.path == "/api/models":
                 return self._json(200, app.models())
+            if u.path == "/api/bridge/panels":
+                return self._json(200, {"panels": app.panels.list()})
+            try:
+                if u.path == "/api/studio/overview":
+                    return self._json(200, studio.studio_overview(app.session, app.panels, bridge))
+                if u.path == "/api/studio/files":
+                    return self._json(200, studio.list_workspace_files(app.session.cwd, (q.get("path") or [""])[0]))
+                if u.path == "/api/studio/file":
+                    return self._json(200, studio.read_workspace_file(app.session.cwd, (q.get("path") or [""])[0]))
+                if u.path == "/api/studio/diff":
+                    return self._json(200, studio.git_diff_summary(app.session.cwd))
+                if u.path == "/api/studio/tree":
+                    return self._json(200, studio.session_tree(app.session))
+                if u.path == "/api/studio/telemetry":
+                    return self._json(200, studio.telemetry_snapshot(app.session, app.panels))
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
             self._json(404, {"error": "not found"})
 
         def _events(self) -> None:
@@ -444,9 +473,19 @@ def make_handler(app: WebApp) -> type:
                 app.hub.leave(q)
                 self.close_connection = True
 
+        def do_DELETE(self) -> None:  # noqa: N802
+            u = urlparse(self.path)
+            if not self._allowed(parse_qs(u.query)):
+                return self._json(403, {"error": "forbidden"})
+            if u.path.startswith("/api/bridge/panels/"):
+                pid = u.path[len("/api/bridge/panels/"):]
+                return self._json(200, {"ok": app.panels.unregister(pid)})
+            self._json(404, {"error": "not found"})
+
         def do_POST(self) -> None:  # noqa: N802
             u = urlparse(self.path)
             if not self._allowed(parse_qs(u.query)):
+                self._drain_body()
                 return self._json(403, {"error": "forbidden"})
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -457,8 +496,14 @@ def make_handler(app: WebApp) -> type:
                     raise ValueError("body must be an object")
             except (ValueError, UnicodeDecodeError) as e:
                 return self._json(400, {"error": f"bad JSON: {e}"})
-            if u.path == "/api/prompt":
+            if u.path in ("/api/prompt", "/api/bridge/prompt"):
                 r = app.submit(str(data.get("text") or ""), data.get("images"))
+                return self._json(200 if r["ok"] else 400, r)
+            if u.path == "/api/bridge/command":
+                cmd_txt = str(data.get("command") or data.get("text") or "").strip()
+                if cmd_txt and not cmd_txt.startswith("/"):
+                    cmd_txt = "/" + cmd_txt
+                r = app.submit(cmd_txt)
                 return self._json(200 if r["ok"] else 400, r)
             if u.path == "/api/session":
                 r = app.switch_session(str(data.get("action") or ""), str(data.get("path") or ""))
@@ -466,11 +511,45 @@ def make_handler(app: WebApp) -> type:
             if u.path == "/api/model":
                 r = app.choose_model(str(data.get("key") or ""))
                 return self._json(200 if r["ok"] else 400, r)
-            if u.path == "/api/abort":
+            if u.path in ("/api/abort", "/api/bridge/abort"):
                 app.session.abort()
                 return self._json(200, {"ok": True})
-            if u.path == "/api/answer":
+            if u.path in ("/api/answer", "/api/bridge/answer"):
                 return self._json(200, {"ok": app.hub.answer(str(data.get("id") or ""), data.get("value"))})
+            if u.path == "/api/bridge/panels":
+                return self._json(200, {"ok": True, "panel": app.panels.register(data)})
+            if u.path == "/api/bridge/panels/action":
+                return self._json(200, app.panels.dispatch_action(str(data.get("id") or ""), data.get("action") or {}))
+            try:
+                if u.path == "/api/studio/capability":
+                    r = studio.toggle_capability(app.session, str(data.get("id") or ""), data.get("enabled"),
+                                                 bool(data.get("per_profile", False)))
+                    app.hub.publish({"type": "state"})
+                    return self._json(200, r)
+                if u.path == "/api/studio/profile":
+                    r = studio.switch_profile(app.session, str(data.get("name") or ""))
+                    app.hub.publish({"type": "state"})
+                    return self._json(200, r)
+                if u.path == "/api/studio/compose":
+                    r = studio.compose_custom_profile(app.session, data)
+                    app.hub.publish({"type": "state"})
+                    return self._json(200, r)
+                if u.path == "/api/studio/thinking":
+                    r = studio.set_thinking(app.session, str(data.get("level") or ""))
+                    app.hub.publish({"type": "state"})
+                    return self._json(200, r)
+                if u.path == "/api/studio/fork":
+                    r = studio.fork_session_entry(app.session, str(data.get("entry_id") or ""),
+                                                  mode=str(data.get("mode") or "fork"))
+                    app.hub.publish({"type": "reset"})
+                    return self._json(200 if r.get("ok") else 400, r)
+                if u.path == "/api/studio/install":
+                    r = studio.install_from_studio(app.session, str(data.get("spec") or ""),
+                                                   kind=str(data.get("kind") or "auto"), local=bool(data.get("local", False)))
+                    app.hub.publish({"type": "state"})
+                    return self._json(200, r)
+            except Exception as e:
+                return self._json(400, {"ok": False, "error": str(e)})
             self._json(404, {"error": "not found"})
 
     def app_host(handler: Any) -> str:
@@ -498,6 +577,7 @@ def serve(session: Any, host: str = "127.0.0.1", port: int = 0, token: Optional[
 def cli(argv: List[str], make_session: Callable[..., Any]) -> int:
     """`make_session(profile, model, ui)` returns a started session."""
     host, port, profile, model, open_browser = "127.0.0.1", 8787, None, None, True
+    attach_target: Optional[str] = None
     it = iter(argv)
     for a in it:
         try:
@@ -511,8 +591,12 @@ def cli(argv: List[str], make_session: Callable[..., Any]) -> int:
                 model = next(it)
             elif a == "--no-open":
                 open_browser = False
+            elif a == "--attach":
+                attach_target = next(it)
+            elif a == "--attach-latest":
+                attach_target = "latest"
             elif a in ("-h", "--help"):
-                print("usage: omni web [--port N] [--profile NAME] [--model PATTERN] [--no-open] [--host ADDRESS]")
+                print("usage: omni web [--port N] [--profile NAME] [--model PATTERN] [--no-open] [--host ADDRESS] [--attach PID|URL|latest]")
                 return 0
             else:
                 print(f"omni web: unknown option {a}")
@@ -520,6 +604,31 @@ def cli(argv: List[str], make_session: Callable[..., Any]) -> int:
         except (StopIteration, ValueError):
             print(f"omni web: {a} needs a value")
             return 2
+    if attach_target is not None:
+        from . import resources as res
+        from .console_bridge import list_active_bridges
+        url = ""
+        if attach_target.startswith(("http://", "https://")):
+            url = attach_target
+        else:
+            rows = list_active_bridges(res.agent_dir())
+            if attach_target == "latest" and rows:
+                url = str(rows[0].get("url") or "")
+            elif attach_target.isdigit():
+                hit = next((r for r in rows if str(r.get("pid")) == attach_target), None)
+                url = str(hit.get("url") or "") if hit else ""
+            elif rows:
+                url = str(rows[0].get("url") or "")
+        if not url:
+            print("No matching active console bridge found. Start one inside a session with `/web` or `/bridge start`.")
+            return 1
+        print(f"\n  Attached to Console Bridge: {url}\n", flush=True)
+        if open_browser:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+        return 0
     ui = WebUI(Hub())
     session = make_session(profile, model, ui)
     try:
@@ -527,7 +636,7 @@ def cli(argv: List[str], make_session: Callable[..., Any]) -> int:
     except OSError as e:
         print(f"omni web: could not listen on {host}:{port}: {e}")
         return 1
-    print(f"\n  Omni is running at {server.url}\n  (the address includes your access key; do not share it)  ·  Ctrl+C to stop\n", flush=True)
+    print(f"\n  Omni Studio is running at {server.url}\n  (the address includes your access key; do not share it)  ·  Ctrl+C to stop\n", flush=True)
     if host not in ("127.0.0.1", "localhost", "::1"):
         print("  Warning: listening beyond this machine over plain HTTP. Prefer an SSH tunnel or VPN.\n")
     if open_browser:
@@ -549,135 +658,5 @@ def cli(argv: List[str], make_session: Callable[..., Any]) -> int:
     return 0
 
 
-PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Omni</title>
-<style>
-:root{--bg:#f7f7f5;--panel:#fff;--ink:#1c1c1a;--dim:#6b6b66;--line:#e2e1dc;--accent:#2f6f5e;--user:#eef3f1;--err:#b3261e;--code:#f0efea}
-@media (prefers-color-scheme:dark){:root{--bg:#161614;--panel:#1f1f1c;--ink:#ecebe6;--dim:#9a9992;--line:#33332f;--accent:#6fbfa6;--user:#232b28;--err:#f2867f;--code:#262622}}
-*{box-sizing:border-box}html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column}
-header{display:flex;gap:12px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
-header b{font-size:16px}header span{color:var(--dim);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:44ch}
-#bar{flex:1}#ctx{font-variant-numeric:tabular-nums}
-main{flex:1;overflow-y:auto;padding:16px}#log{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:10px}
-.msg{padding:10px 14px;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere}
-.user{background:var(--user);align-self:flex-end;max-width:85%}.assistant{background:var(--panel);border:1px solid var(--line)}
-.thinking{color:var(--dim);font-style:italic;font-size:13px;border-left:2px solid var(--line);padding:2px 10px;white-space:pre-wrap}
-.notice{color:var(--dim);font-size:13px;padding:2px 4px;white-space:pre-wrap}.notice.error{color:var(--err)}.notice.warning{color:var(--err)}
-details.tool{border:1px solid var(--line);border-radius:8px;background:var(--panel);font-size:13px}
-details.tool summary{cursor:pointer;padding:6px 10px;font-family:ui-monospace,Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-details.tool.fail summary{color:var(--err)}details.tool pre{margin:0;padding:8px 10px;border-top:1px solid var(--line);overflow:auto;max-height:340px;background:var(--code)}
-.panel{border:1px solid var(--line);border-radius:8px;background:var(--panel)}.panel h4{margin:0;padding:6px 10px;border-bottom:1px solid var(--line);font-size:13px;color:var(--dim)}
-.panel pre{margin:0;padding:8px 10px;overflow:auto;max-height:420px;font-size:13px}
-pre,code{font-family:ui-monospace,Consolas,monospace}
-footer{border-top:1px solid var(--line);background:var(--panel);padding:10px 16px}
-#form{max-width:860px;margin:0 auto;display:flex;gap:8px;align-items:flex-end;position:relative}
-textarea{flex:1;resize:none;min-height:44px;max-height:220px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);font:inherit}
-button{font:inherit;padding:10px 16px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
-button.primary{background:var(--accent);border-color:var(--accent);color:#fff}button:disabled{opacity:.5;cursor:default}
-textarea:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-#hints{position:absolute;bottom:100%;left:0;right:0;margin-bottom:6px;background:var(--panel);border:1px solid var(--line);border-radius:10px;max-height:260px;overflow:auto;display:none}
-#hints div{padding:6px 12px;cursor:pointer;display:flex;gap:10px}#hints div.on,#hints div:hover{background:var(--user)}#hints small{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-dialog{border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--ink);max-width:min(560px,92vw);padding:18px}
-dialog::backdrop{background:rgba(0,0,0,.4)}dialog h3{margin:0 0 10px;font-size:16px}dialog p{white-space:pre-wrap;color:var(--dim);margin:0 0 12px;max-height:40vh;overflow:auto}
-dialog .opts{display:flex;flex-direction:column;gap:6px;max-height:50vh;overflow:auto}dialog .opts button{text-align:left}
-.hb{padding:4px 10px;font-size:13px;border-radius:8px}.hb span{color:var(--dim)}
-#pics{display:none;gap:6px;position:absolute;bottom:100%;left:0;margin-bottom:6px}#pics.on{display:flex}
-#pics img{height:56px;border-radius:6px;border:1px solid var(--line);cursor:pointer}
-main.drop{outline:2px dashed var(--accent);outline-offset:-8px}
-.list{display:flex;flex-direction:column;gap:4px;max-height:60vh;overflow:auto}.list button{text-align:left;display:flex;flex-direction:column;gap:2px}
-.list button small{color:var(--dim)}.list button.cur{border-color:var(--accent)}
-dialog input.filter{margin-bottom:8px}
-dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}dialog input{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit}
-</style></head><body>
-<header><b>Omni</b><button type="button" class="hb" id="pickModel" title="Choose model"><span id="model"></span></button>
-<span id="cwd"></span><span id="bar"></span><span id="ctx"></span><button type="button" class="hb" id="pickSession">Sessions</button></header>
-<main id="main"><div id="log" aria-live="polite"></div></main>
-<footer><form id="form"><div id="hints" role="listbox"></div>
-<div id="pics"></div><textarea id="box" rows="1" placeholder="Message Omni   ·   / for commands   ·   Enter to send, Shift+Enter for a new line" aria-label="Message"></textarea>
-<button type="button" id="stop" hidden>Stop</button><button class="primary" id="send">Send</button></form></footer>
-<dialog id="dlg"></dialog>
-<script>
-const key=new URLSearchParams(location.search).get('k')||'';
-const $=id=>document.getElementById(id), log=$('log'), box=$('box'), main=$('main');
-let cur=null, think=null, tools={}, commands=[], busy=false, hintIndex=0;
-const api=(path,body)=>fetch(path,{method:body?'POST':'GET',headers:{'X-Omni-Key':key,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined}).then(r=>r.json());
-function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
-function add(e){const near=main.scrollHeight-main.scrollTop-main.clientHeight<120;log.appendChild(e);if(near)main.scrollTop=main.scrollHeight;return e}
-function stick(){if(main.scrollHeight-main.scrollTop-main.clientHeight<160)main.scrollTop=main.scrollHeight}
-function setBusy(b){busy=b;$('stop').hidden=!b;$('send').textContent=b?'Steer':'Send'}
-function showState(s){if(s.model!==undefined)$('model').textContent=s.model+(s.profile?' · '+s.profile:'');if(s.cwd)$('cwd').textContent=s.cwd;
- if(s.context&&s.context.window){$('ctx').textContent=Math.round(s.context.percent||0)+'% of context'}if(s.busy!==undefined)setBusy(s.busy);if(s.name)document.title=s.name+' · Omni'}
-function argLine(a){try{const s=JSON.stringify(a);return s.length>140?s.slice(0,140)+'…':s}catch(e){return ''}}
-function handle(ev){
- if(ev.type==='user'){cur=null;think=null;add(el('div','msg user',ev.text+(ev.images?'  ['+ev.images+' image'+(ev.images>1?'s':'')+']':'')));if(!ev.history)setBusy(true)}
- else if(ev.type==='assistant'){add(el('div','msg assistant',ev.text))}
- else if(ev.type==='delta'){if(!cur){cur=add(el('div','msg assistant',''));think=null}cur.textContent+=ev.text;stick()}
- else if(ev.type==='thinking'){if(!think){think=add(el('div','thinking',''));cur=null}think.textContent+=ev.text;stick()}
- else if(ev.type==='message_end'){cur=null;think=null;if(ev.error)add(el('div','notice error',ev.error))}
- else if(ev.type==='tool_start'){cur=null;think=null;const d=el('details','tool');d.appendChild(el('summary','',ev.name+' '+argLine(ev.args)+'  …'));tools[ev.id]=add(d)}
- else if(ev.type==='tool_end'){let d=tools[ev.id];if(!d){d=el('details','tool');d.appendChild(el('summary','',ev.name));add(d)}
-  const s=d.querySelector('summary');s.textContent=s.textContent.replace(/  …$/,'')+(ev.ok?'  ✓':'  ✗');if(!ev.ok)d.classList.add('fail');
-  if(!d.querySelector('pre'))d.appendChild(el('pre','',ev.text||'(no output)'));delete tools[ev.id]}
- else if(ev.type==='notice'){add(el('div','notice '+(ev.level||''),ev.message))}
- else if(ev.type==='panel'){const p=el('div','panel');p.appendChild(el('h4','',ev.title));p.appendChild(el('pre','',ev.text));add(p)}
- else if(ev.type==='done'){cur=null;think=null;setBusy(false)}
- else if(ev.type==='state'){showState(ev)}
- else if(ev.type==='reset'){log.textContent='';tools={};cur=null;load()}
- else if(ev.type==='editor'){box.value=ev.text;box.focus()}
- else if(ev.type==='copy'){navigator.clipboard&&navigator.clipboard.writeText(ev.text).catch(()=>{})}
- else if(ev.type==='ask'){ask(ev)}
- else if(ev.type==='ask_done'){const d=$('dlg');if(d.open&&d.dataset.id===ev.id)d.close()}
-}
-function ask(ev){const d=$('dlg');d.textContent='';d.dataset.id=ev.id;d.appendChild(el('h3','',ev.title));
- const reply=v=>{api('/api/answer',{id:ev.id,value:v});d.close()};
- if(ev.kind==='select'){const o=el('div','opts');ev.options.forEach((t,i)=>{const b=el('button','',t);b.type='button';b.onclick=()=>reply(i);o.appendChild(b)});d.appendChild(o);
-  const r=el('div','row'),c=el('button','','Cancel');c.type='button';c.onclick=()=>reply(null);r.appendChild(c);d.appendChild(r)}
- else if(ev.kind==='confirm'){if(ev.message)d.appendChild(el('p','',ev.message));const r=el('div','row'),n=el('button','','No'),y=el('button','primary','Yes');
-  n.type=y.type='button';n.onclick=()=>reply(false);y.onclick=()=>reply(true);r.appendChild(n);r.appendChild(y);d.appendChild(r)}
- else{const i=el('input');i.type=ev.secret?'password':'text';i.placeholder=ev.placeholder||'';i.value=ev.prefill||'';i.setAttribute('aria-label',ev.title);d.appendChild(i);
-  const r=el('div','row'),c=el('button','','Cancel'),k=el('button','primary','OK');c.type=k.type='button';c.onclick=()=>reply(null);k.onclick=()=>reply(i.value);
-  i.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();reply(i.value)}};r.appendChild(c);r.appendChild(k);d.appendChild(r)}
- d.oncancel=e=>{e.preventDefault();reply(ev.kind==='confirm'?false:null)};d.showModal()}
-function hints(){const h=$('hints'),v=box.value;if(!v.startsWith('/')||v.includes(' ')||v.includes('\n')){h.style.display='none';return[]}
- const q=v.slice(1).toLowerCase(),m=commands.filter(c=>c.name.toLowerCase().startsWith(q)).slice(0,40);h.textContent='';if(!m.length){h.style.display='none';return[]}
- hintIndex=Math.min(hintIndex,m.length-1);m.forEach((c,i)=>{const r=el('div',i===hintIndex?'on':'');r.setAttribute('role','option');r.appendChild(el('span','','/'+c.name));r.appendChild(el('small','',c.description));
-  r.onmousedown=e=>{e.preventDefault();box.value='/'+c.name+' ';h.style.display='none';box.focus()};h.appendChild(r)});h.style.display='block';return m}
-let pics=[];
-function showPics(){const p=$('pics');p.textContent='';pics.forEach((x,i)=>{const im=el('img');im.src='data:'+x.mimeType+';base64,'+x.data;
- im.alt='attached image '+(i+1)+' (click to remove)';im.title='Click to remove';im.onclick=()=>{pics.splice(i,1);showPics()};p.appendChild(im)});p.classList.toggle('on',pics.length>0)}
-function addFiles(files){[...files].filter(f=>/^image\/(png|jpeg|gif|webp)$/.test(f.type)).slice(0,6-pics.length).forEach(f=>{
- if(f.size>8e6){handle({type:'notice',level:'error',message:f.name+' is larger than 8 MB'});return}
- const r=new FileReader();r.onload=()=>{pics.push({mimeType:f.type,data:String(r.result).split(',')[1]});showPics()};r.readAsDataURL(f)})}
-box.addEventListener('paste',e=>{const f=e.clipboardData&&e.clipboardData.files;if(f&&f.length){e.preventDefault();addFiles(f)}});
-main.addEventListener('dragover',e=>{e.preventDefault();main.classList.add('drop')});main.addEventListener('dragleave',()=>main.classList.remove('drop'));
-main.addEventListener('drop',e=>{e.preventDefault();main.classList.remove('drop');addFiles(e.dataTransfer.files)});
-function send(){const t=box.value.trim();if(!t&&!pics.length)return;const body={text:t};if(pics.length)body.images=pics;
- api('/api/prompt',body).then(r=>{if(!r.ok){handle({type:'notice',level:'error',message:r.error||'could not send'});return}
-  box.value='';box.style.height='auto';pics=[];showPics()});$('hints').style.display='none'}
-function chooser(title,rows,pick,filterText){const d=$('dlg');d.textContent='';d.appendChild(el('h3','',title));
- const f=el('input','filter');f.placeholder=filterText;f.setAttribute('aria-label',filterText);const l=el('div','list');
- const draw=()=>{l.textContent='';const q=f.value.toLowerCase();rows.filter(r=>(r.label+' '+r.sub).toLowerCase().includes(q)).slice(0,200).forEach(r=>{
-  const b=el('button',r.cur?'cur':'');b.type='button';b.appendChild(el('span','',r.label));if(r.sub)b.appendChild(el('small','',r.sub));
-  b.onclick=()=>{d.close();pick(r)};l.appendChild(b)})};f.oninput=draw;d.appendChild(f);d.appendChild(l);
- const row=el('div','row'),c=el('button','','Close');c.type='button';c.onclick=()=>d.close();row.appendChild(c);d.appendChild(row);
- d.oncancel=null;draw();d.showModal();f.focus()}
-$('pickModel').onclick=()=>api('/api/models').then(r=>chooser('Model',r.models.map(m=>({key:m.key,label:m.name,cur:m.key===r.current,
- sub:m.key+(m.images?' · images':'')+(m.reasoning?' · reasoning':'')})),m=>api('/api/model',{key:m.key}).then(x=>{if(!x.ok)handle({type:'notice',level:'error',message:x.error})}),'Filter models'));
-$('pickSession').onclick=()=>api('/api/sessions').then(r=>chooser('Sessions',[{new:1,label:'+ New session',sub:''}].concat(r.sessions.map(x=>({path:x.path,cur:x.current,
- label:x.name||x.first||'(empty)',sub:new Date(x.mtime*1000).toLocaleString()+' · '+x.messages+' messages'}))),
- x=>api('/api/session',x.new?{action:'new'}:{action:'resume',path:x.path}).then(y=>{if(!y.ok)handle({type:'notice',level:'error',message:y.error||'could not switch'})}),'Filter sessions'));
-$('form').onsubmit=e=>{e.preventDefault();send()};$('stop').onclick=()=>api('/api/abort',{});
-box.oninput=()=>{box.style.height='auto';box.style.height=Math.min(box.scrollHeight,220)+'px';hintIndex=0;hints()};
-box.onkeydown=e=>{const m=$('hints').style.display==='block'?hints():[];
- if(m.length&&(e.key==='ArrowDown'||e.key==='ArrowUp')){e.preventDefault();hintIndex=(hintIndex+(e.key==='ArrowDown'?1:-1)+m.length)%m.length;hints();return}
- if(m.length&&e.key==='Tab'){e.preventDefault();box.value='/'+m[hintIndex].name+' ';$('hints').style.display='none';return}
- if(e.key==='Escape'){if(m.length)$('hints').style.display='none';else if(busy)api('/api/abort',{});return}
- if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send()}};
-function load(){return api('/api/state').then(s=>{commands=s.commands||[];showState(s);(s.history||[]).forEach(h=>handle(Object.assign({history:1},h)));setBusy(!!s.busy);main.scrollTop=main.scrollHeight})}
-function listen(){const es=new EventSource('/api/events?k='+encodeURIComponent(key));es.onmessage=m=>{try{handle(JSON.parse(m.data))}catch(e){}};
- es.onerror=()=>{es.close();setTimeout(listen,1500)}}
-load().then(listen);box.focus();
-</script></body></html>
-"""
+from .web_studio import STUDIO_PAGE as PAGE  # noqa: E402
+

@@ -17,8 +17,7 @@
     "+nodes",
     "+consensus",
     "+voice",
-    "+context-trim",
-    "+persona",
+    "+mcp-audit",
     "+commit",
     "+auto-title"
   ]
