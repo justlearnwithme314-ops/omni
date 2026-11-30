@@ -1,0 +1,20 @@
+{
+  "name": "pure",
+  "description": "Ultra-minimal: 4 core tools only. No extensions, no skills, no prompt templates, no context files, no MCP, no modules.",
+  "accent": "#9ece6a",
+  "tools": "read,bash,edit,write",
+  "pi_extensions": false,
+  "omni_plugins_pi": false,
+  "mcp": false,
+  "skills": false,
+  "bundled_skills": false,
+  "prompt_templates": false,
+  "context_files": false,
+  "ignore_overlay": true,
+  "omni_registry": {
+    "enabled": false
+  },
+  "permission_gate": false,
+  "capabilities": [],
+  "prompt_append": ""
+}

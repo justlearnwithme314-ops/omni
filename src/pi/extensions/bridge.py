@@ -70,6 +70,7 @@ class ExtensionHost:
         self.provider_streams: Dict[str, Any] = {}
         self._logins: Dict[str, Any] = {}  # loginId -> (oauth.Interaction, finished Event) while an extension login runs
         self.mcp_servers: Dict[str, Dict[str, Any]] = {}   # registered by extensions
+        self.refreshable_providers: set = set()
         self.features: Dict[str, Any] = {"terminalInput": 0, "autocomplete": False, "triggerCharacters": [],
                                          "editor": False, "markdownTransformers": 0}
         self._last_state = ""
@@ -424,6 +425,8 @@ class ExtensionHost:
         elif method == "pi.registerProvider":
             cfg = dict(p.get("config") or {})
             name = p["name"]
+            if cfg.pop("hasRefreshModels", False):
+                self.refreshable_providers.add(name)
             if str(cfg.get("api", "")).startswith("ext:"):
                 self._register_js_api(cfg["api"], name)
             oa = cfg.pop("oauth", None)
@@ -432,6 +435,7 @@ class ExtensionHost:
             s.registry.register_provider(name, cfg)
         elif method == "pi.unregisterProvider":
             from ..ai import oauth
+            self.refreshable_providers.discard(p["name"])
             oauth.unregister_extension_provider(p["name"])
             s.registry.unregister_provider(p["name"])
         elif method == "oauth.auth":
@@ -474,7 +478,9 @@ class ExtensionHost:
         elif method == "auth.has":
             return s.auth.has_auth(p.get("provider") or "")
         elif method == "models.refresh":
-            s.registry.reload()
+            provs = p.get("providers") if isinstance(p.get("providers"), list) else None
+            return s.refresh_models(providers=provs, force=bool(p.get("force")),
+                                    allow_network=p.get("allowNetwork", True) is not False)
         elif method == "ctx.abort":
             s.abort()
         elif method == "ctx.shutdown":
@@ -576,6 +582,43 @@ class ExtensionHost:
 
         oauth.register_extension_provider(provider, str(info.get("name") or provider), login, refresh,
                                           api_key if info.get("hasGetApiKey") else None)
+
+    def refresh_provider_models(self, provider: str, *, force: bool = False, allow_network: bool = True,
+                                timeout: float = 20.0) -> Dict[str, Any]:
+        """Invoke an extension provider's `refreshModels(context)` RPC and persist/reload results."""
+        from ..ai.discovery import load_models_store, save_models_store
+        s = self.session
+        store = load_models_store(s.agent_dir)
+        stored = store.get(provider)
+
+        entry = s.auth.entry(provider)
+        if isinstance(entry, dict) and entry.get("type") == "oauth":
+            s.auth.get_api_key(provider)  # refreshes expired access tokens before passing credential to Node
+            entry = s.auth.entry(provider) or entry
+            credential: Optional[Dict[str, Any]] = entry
+        else:
+            key = s.auth.get_api_key(provider)
+            credential = {"type": "api_key", "key": key} if key else None
+
+        res = self.call(
+            "provider_refresh_models",
+            {"name": provider, "credential": credential, "stored": stored, "allowNetwork": allow_network, "force": force},
+            timeout=timeout,
+        ) or {}
+        if not res.get("supported"):
+            return {"ok": True, "provider": provider, "supported": False, "count": 0}
+        persisted = res.get("persisted")
+        if isinstance(persisted, dict):
+            store[provider] = persisted
+            save_models_store(s.agent_dir, store)
+        models = res.get("models")
+        if isinstance(models, list) and models:
+            prov_cfg = dict(s.registry.extension_providers.get(provider) or {})
+            prov_cfg["models"] = models
+            s.registry.extension_providers[provider] = prov_cfg
+            s.registry.reload()
+            self.sync_state()
+        return {"ok": True, "provider": provider, "supported": True, "models": models or [], "count": len(models or [])}
 
     def _register_js_api(self, api: str, provider: str) -> None:
         from ..ai.stream import register_api, _Builder

@@ -9,6 +9,10 @@ A profile says which parts of the harness load, from the barebones `core` up to 
     omni_registry      {"enabled": bool, "sources": [mcp, hermes, openclaw, omni]} - Omni's plugin registry
     permission_gate    confirm destructive tool calls
     mcp                false = do not start MCP servers
+    skills             false = do not discover or load skills
+    prompt_templates   false = do not discover or load prompt templates
+    context_files      false = do not load AGENTS.md / CLAUDE.md context files
+    ignore_overlay     true = ignore global omni-capabilities.json toggles
     skills_budget_chars  cap on the skills listing in the prompt (descriptions are shortened to fit)
     prompt_append      extra system prompt text
     accent / description  UI chrome
@@ -40,8 +44,8 @@ BUILTIN: Dict[str, Dict[str, Any]] = {
              "capabilities": [], "prompt_append": ""},
 }
 ALIASES = {"default": "core", "minimal": "core", "barebones": "core", "pi": "core", "omp": "coder", "ohmypi": "coder",
-           "hermes": "assistant", "openclaw": "autonomous"}
-ORDER = ["core", "lean", "coder", "assistant", "balanced", "autonomous", "full", "evolve", "opencode", "enterprise"]
+           "hermes": "assistant", "openclaw": "autonomous", "bare": "pure", "zero": "pure", "naked": "pure"}
+ORDER = ["core", "lean", "coder", "assistant", "balanced", "autonomous", "full", "evolve", "opencode", "enterprise", "pure"]
 
 HARNESS_ORDER = ("Pi", "Oh My Pi", "OpenClaw", "OpenCode", "Hermes", "Temporal", "Daytona", "Langfuse")
 HARNESS_PRESET_ALIASES = {
@@ -516,8 +520,15 @@ def describe_profile(name: Optional[str]) -> List[str]:
     lines += [f"    {c:<19} {caps[c].description if c in caps else '(unknown)'}" for c in prof.get("capabilities") or []] or ["    (none)"]
     on = [c.id for c in caps.values() if c.is_on is not None and c.is_on(prof)]
     lines.append(f"  hosts on: {', '.join(sorted(on)) or '(none)'}")
+    disabled = [k for k in ("pi_extensions", "omni_plugins_pi", "mcp", "skills", "prompt_templates", "context_files")
+                if prof.get(k) is False]
+    if disabled:
+        lines.append(f"  disabled: {', '.join(disabled)}")
+    if prof.get("ignore_overlay"):
+        lines.append("  ignore_overlay: true")
     skip = {"name", "description", "tools", "capabilities", "accent", "pi_extensions", "omni_plugins_pi",
-            "omni_registry", "permission_gate", "mcp", "prompt_append", "_overlay"}
+            "omni_registry", "permission_gate", "mcp", "skills", "prompt_templates", "context_files",
+            "bundled_skills", "ignore_overlay", "prompt_append", "_overlay"}
     for k in sorted(k for k in prof if k not in skip and prof.get(k)):
         lines.append(f"  {k}: {json.dumps(prof[k])}")
     return lines
@@ -618,7 +629,7 @@ def resolve_profile_overlays(profile: Dict[str, Any], agent_dir: Path, include_g
     prof = json.loads(json.dumps(profile))
     enabled = [c for c in prof.get("capabilities") or [] if isinstance(c, str)]
     combined: Dict[str, bool] = {}
-    if include_global:
+    if include_global and not prof.get("ignore_overlay"):
         combined.update(read_overlay(agent_dir))
     combined.update(read_profile_overlay(agent_dir, prof.get("name")))
     for cid, on in combined.items():

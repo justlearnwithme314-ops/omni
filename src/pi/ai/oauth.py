@@ -485,8 +485,73 @@ ANTIGRAVITY_SCOPES = " ".join([
     "https://www.googleapis.com/auth/userinfo.profile", "https://www.googleapis.com/auth/cclog",
     "https://www.googleapis.com/auth/experimentsandconfigs", "https://www.googleapis.com/auth/aicode"])
 CLOUD_CODE_ASSIST = "https://daily-cloudcode-pa.googleapis.com"
-ANTIGRAVITY_UA = "antigravity/hub/2.26.0 (aidev_client; os_type=windows; arch=amd64; cl=1005016104)"
 _ANTIGRAVITY_META = {"ideType": "ANTIGRAVITY"}
+
+# OMP `catalog/src/wire/gemini-headers.ts`: the backend gates newer models on the client version, so the version
+# follows the latest Antigravity release (its update manifest), with a pinned fallback; os/arch name the native build
+# for this OS (macOS darwin/arm64, Linux linux/amd64, Windows windows/amd64 - no other builds exist).
+DEFAULT_ANTIGRAVITY_VERSION = "2.26.0"
+ANTIGRAVITY_MANIFEST_URL = ("https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/"
+                            "latest-arm64-mac.yml")
+_ANTIGRAVITY_BUILDS = {"darwin": ("darwin", "arm64"), "linux": ("linux", "amd64"), "win32": ("windows", "amd64")}
+_ag_version: Dict[str, Any] = {"found": None, "failed_at": 0.0}
+_ag_lock = threading.Lock()
+
+
+def parse_antigravity_manifest_version(text: str) -> Optional[str]:
+    for line in (text or "").splitlines():
+        m = re.match(r"""^\s*version\s*:\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))\s*(?:#.*)?$""", line)
+        if m:
+            v = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+            return v if re.fullmatch(r"\d+\.\d+\.\d+", v) else None
+    return None
+
+
+def antigravity_version(lookup: bool = True) -> str:
+    """env override -> the version in Antigravity's update manifest (looked up once per process, 5 s at most,
+    not retried for 10 minutes after a failure) -> the pinned fallback."""
+    env = os.environ.get("PI_AI_ANTIGRAVITY_VERSION") or os.environ.get("OMNI_ANTIGRAVITY_VERSION")
+    if env:
+        return env
+    if _ag_version["found"] or not lookup or os.environ.get("PI_OFFLINE") or os.environ.get("OMNI_OFFLINE"):
+        return _ag_version["found"] or DEFAULT_ANTIGRAVITY_VERSION
+    with _ag_lock:
+        if not _ag_version["found"] and time.time() - _ag_version["failed_at"] > 600:
+            try:
+                req = urllib.request.Request(ANTIGRAVITY_MANIFEST_URL, headers={"Cache-Control": "no-cache",
+                                                                                "User-Agent": "electron-builder"})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    _ag_version["found"] = parse_antigravity_manifest_version(r.read(65536).decode("utf-8", "replace"))
+            except Exception:
+                pass
+            if not _ag_version["found"]:
+                _ag_version["failed_at"] = time.time()
+    return _ag_version["found"] or DEFAULT_ANTIGRAVITY_VERSION
+
+
+def antigravity_user_agent(lookup: bool = True) -> str:
+    import sys
+    os_name, arch = _ANTIGRAVITY_BUILDS.get(sys.platform, ("linux", "amd64"))
+    os_name = os.environ.get("PI_AI_ANTIGRAVITY_OS") or os_name
+    arch = os.environ.get("PI_AI_ANTIGRAVITY_ARCH") or arch
+    cl = os.environ.get("PI_AI_ANTIGRAVITY_CL") or "1005016104"
+    return f"antigravity/hub/{antigravity_version(lookup)} (aidev_client; os_type={os_name}; arch={arch}; cl={cl})"
+
+
+def antigravity_headers(access: str) -> Dict[str, str]:
+    """What every Cloud Code Assist request carries (OMP's getAntigravityHeaders, plus the bearer token)."""
+    return {"Authorization": f"Bearer {access}", "Content-Type": "application/json", "User-Agent": antigravity_user_agent()}
+
+
+def _validation_message(text: str, email: Optional[str] = None) -> Optional[str]:
+    """OMP's formatGoogleValidationRequiredMessage: Google wants the account verified in a browser first."""
+    m = re.search(r"https://(?:accounts\.google\.com|[a-z0-9.-]*google\.com)/[^\s\"'<>]*(?:signin|verif|continue)[^\s\"'<>]*",
+                  text or "", re.I)
+    if not m:
+        return None
+    who = f" ({email})" if email else ""
+    return (f"Google needs you to verify this account{who} before Antigravity can be used. Open this page in your "
+            f"browser, complete it, then sign in again:\n{m.group(0)}")
 
 
 def _omp_dirs() -> List[Path]:
@@ -536,8 +601,7 @@ def _antigravity_unavailable() -> Optional[str]:
 
 
 def _cloud_code(path: str, access: str, body: Optional[Dict[str, Any]] = None, method: str = "POST") -> Dict[str, Any]:
-    return http_json(f"{CLOUD_CODE_ASSIST}/v1internal{path}", body, method=method,
-                     headers={"Authorization": f"Bearer {access}", "User-Agent": ANTIGRAVITY_UA})
+    return http_json(f"{CLOUD_CODE_ASSIST}/v1internal{path}", body, method=method, headers=antigravity_headers(access))
 
 
 def discover_antigravity_project(access: str, notify: Callable[[str], None] = lambda _m: None) -> str:
@@ -624,7 +688,10 @@ def login_antigravity(ia: Interaction) -> Dict[str, Any]:
         cred["email"] = http_json(GOOGLE_USERINFO_URL, headers={"Authorization": f"Bearer {cred['access']}"}).get("email")
     except OAuthError:
         pass
-    cred["projectId"] = discover_antigravity_project(cred["access"], lambda m: ia.notify(m, "info"))
+    try:
+        cred["projectId"] = discover_antigravity_project(cred["access"], lambda m: ia.notify(m, "info"))
+    except OAuthError as e:
+        raise OAuthError(_validation_message(str(e), cred.get("email")) or str(e)) from None
     return cred
 
 
@@ -635,7 +702,10 @@ def refresh_antigravity(cred: Dict[str, Any]) -> Dict[str, Any]:
     body = {"grant_type": "refresh_token", "refresh_token": cred["refresh"], "client_id": cid}
     if secret:
         body["client_secret"] = secret
-    return _google_credential(http_json(GOOGLE_TOKEN_URL, body, form=True), cred)  # keeps projectId / email
+    fresh = _google_credential(http_json(GOOGLE_TOKEN_URL, body, form=True), cred)  # keeps projectId / email
+    if not fresh.get("projectId"):     # OMP's refresh `require "projectId"`: find it again rather than fail later
+        fresh["projectId"] = discover_antigravity_project(fresh["access"])
+    return fresh
 
 
 # ------------------------------------------------------------------------------------- openai codex
@@ -946,7 +1016,7 @@ def refresh_github_copilot(cred: Dict[str, Any]) -> Dict[str, Any]:
 # ========================================================================================== registry
 PROVIDERS: Dict[str, OAuthProvider] = {
     "anthropic": OAuthProvider("anthropic", "Anthropic (Claude Pro/Max)", login_anthropic, refresh_anthropic),
-    "google-antigravity": OAuthProvider("google-antigravity", "Google Antigravity (Gemini, Claude via Google)",
+    "google-antigravity": OAuthProvider("google-antigravity", "Google Antigravity (Gemini, Claude, GPT-OSS)",
                                         login_antigravity, refresh_antigravity, _antigravity_unavailable),
     "openai-codex": OAuthProvider("openai-codex", "ChatGPT Plus/Pro (Codex Subscription)", login_openai_codex,
                                   refresh_openai_codex),

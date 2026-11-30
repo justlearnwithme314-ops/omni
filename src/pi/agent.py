@@ -186,15 +186,16 @@ class AgentSession:
         self.agent_dir.mkdir(parents=True, exist_ok=True)
         self.ui = ui  # object implementing ui.* methods used by extensions (select/confirm/input/notify/...)
         from .caps import CapabilityManager
-        self._no_extensions_flag = opts.no_extensions  # the user's own -ne, kept apart from what a profile decides
+        self._no_extensions_flag = opts.no_extensions  # the user's own flags, kept apart from what a profile decides
+        self._no_skills_flag = opts.no_skills
+        self._no_prompt_templates_flag = opts.no_prompt_templates
+        self._no_context_files_flag = opts.no_context_files
+        self._omni_plugin_dir_initial = opts.omni_plugin_dir
         self.base_profile: Dict[str, Any] = {}
         self.profile: Dict[str, Any] = {}
         self._resolve_profile(opts.profile)
         self.caps = CapabilityManager(self)
-        if not self.profile.get("pi_extensions", True):
-            opts.no_extensions = True
-        if not self.profile.get("omni_plugins_pi", True):
-            opts.omni_plugin_dir = None
+        self._apply_profile_flags()
         self.omni_tools: Dict[str, ToolDef] = {}
         self.gate = None
         self.listeners: List[Callable[[Dict[str, Any]], None]] = []
@@ -1462,6 +1463,34 @@ class AgentSession:
         self._notify({"type": "compaction_end", "entry": entry})
         return entry
 
+    def refresh_models(
+        self,
+        providers: Optional[List[str]] = None,
+        *,
+        force: bool = False,
+        allow_network: bool = True,
+    ) -> Dict[str, Any]:
+        """Refresh model catalogs for `providers` (or all signed-in + refreshable providers)."""
+        from .ai import discovery
+        if providers is not None:
+            targets = [str(p).strip() for p in providers if str(p).strip()]
+        else:
+            known = sorted({m["provider"] for m in self.registry.all() if m.get("provider") != "faux"})
+            ref_ext = set(getattr(self.ext, "refreshable_providers", ()))
+            targets = [p for p in known if p in ref_ext or self.auth.has_auth(p)]
+        updated: List[Dict[str, Any]] = []
+        errors: Dict[str, str] = {}
+        for prov in targets:
+            res_p = discovery.refresh_provider(self, prov, force=force, allow_network=allow_network)
+            if res_p.get("ok"):
+                if res_p.get("count"):
+                    updated.append({"provider": prov, "count": res_p["count"], "cached": bool(res_p.get("cached"))})
+            else:
+                errors[prov] = str(res_p.get("error") or "refresh failed")
+        if updated:
+            self._notify({"type": "state"})
+        return {"updated": updated, "errors": errors}
+
     # ================================================================================== model / thinking
     def set_model(self, model: Dict[str, Any]) -> None:
         prev = self.model
@@ -1613,18 +1642,48 @@ class AgentSession:
         if self.mcp is not None:
             self.mcp.close()
 
+    def _apply_profile_flags(self) -> None:
+        self.opts.no_extensions = self._no_extensions_flag or (self.profile.get("pi_extensions", True) is False)
+        self.opts.no_skills = self._no_skills_flag or (self.profile.get("skills", True) is False)
+        self.opts.no_prompt_templates = self._no_prompt_templates_flag or (self.profile.get("prompt_templates", True) is False)
+        self.opts.no_context_files = self._no_context_files_flag or (self.profile.get("context_files", True) is False)
+        if self.profile.get("omni_plugins_pi", True) is False:
+            self.opts.omni_plugin_dir = None
+        elif self._omni_plugin_dir_initial is not None:
+            self.opts.omni_plugin_dir = self._omni_plugin_dir_initial
+
+    def _ensure_valid_model_after_reload(self) -> None:
+        if not self.model:
+            return
+        from .ai.models import PROVIDERS
+        prov = str(self.model.get("provider") or "")
+        if (
+            prov in PROVIDERS
+            or prov in self.registry.extension_providers
+            or prov in self.registry.provider_overrides
+        ):
+            return
+        fallback = None
+        if prov == "antigravity" and self.auth.has_auth("google-antigravity"):
+            fallback = self.registry.find("google-antigravity", str(self.model.get("id") or ""))
+        if not fallback:
+            fallback = self._first_authenticated_model()
+        if fallback:
+            self.model = fallback
+            level = (
+                fallback.get("_thinking")
+                or self.opts.thinking
+                or self.thinking_level
+                or self.settings.get("defaultThinkingLevel", "medium")
+            )
+            self.thinking_level = clamp_thinking(fallback, level)
+
     def switch_profile(self, name: str) -> None:
         """Apply another profile in place (tools, hosts, gate, prompt) and reload resources."""
         self._resolve_profile(name)
         self.opts.profile = self.profile["name"]
         self.opts.tools = None
-        self.opts.no_extensions = not self.profile.get("pi_extensions", True)
-        if not self.profile.get("omni_plugins_pi", True):
-            self.opts.omni_plugin_dir = None
-        elif self.opts.omni_plugin_dir is None:
-            from .profiles import PROJECT_ROOT
-            cand = PROJECT_ROOT / "plugins" / "pi"
-            self.opts.omni_plugin_dir = str(cand) if cand.is_dir() else None
+        self._apply_profile_flags()
         self.reload()
 
     def reload(self) -> None:
@@ -1636,9 +1695,10 @@ class AgentSession:
             pass
         self.ext = NullHost()
         self.settings.reload()
+        self.registry.extension_providers.clear()
         self.registry.reload()
         self._resolve_profile(self.opts.profile)  # picks up capability toggles
-        self.opts.no_extensions = self._no_extensions_flag or not self.profile.get("pi_extensions", True)
+        self._apply_profile_flags()
         self.load_resources()
         if not self.opts.no_extensions:
             self._start_extensions()
@@ -1649,5 +1709,7 @@ class AgentSession:
             self.mcp = None
         self._mcp_auto = set()
         self._start_mcp()
+        self._ensure_valid_model_after_reload()
+        self.last_system_prompt = self.system_prompt()
         self.emit("session_start", {"reason": "reload"})
         self._apply_discovered_resources(self.emit("resources_discover", {"reason": "reload"}))

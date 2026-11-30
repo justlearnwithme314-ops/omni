@@ -178,7 +178,8 @@ def effective_profile(profile: Dict[str, Any], agent_dir: Path, use_overlay: boo
     caps = load_builtin()
     prof = json.loads(json.dumps(profile))  # deep copy; profiles are plain data
     enabled = [c for c in prof.get("capabilities") or [] if isinstance(c, str)]
-    overlay = dict(read_overlay(agent_dir)) if use_overlay else {}
+    ignore_global = bool(prof.get("ignore_overlay"))
+    overlay = dict(read_overlay(agent_dir)) if (use_overlay and not ignore_global) else {}
     if use_overlay and prof.get("name"):
         try:
             from ..profiles import read_profile_overlay

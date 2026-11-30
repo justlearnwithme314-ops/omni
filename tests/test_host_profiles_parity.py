@@ -486,7 +486,7 @@ class TestProfilesUpgrades(CapCase):
         self.assertEqual(profiles.ORDER[:5], ["core", "lean", "coder", "assistant", "balanced"])
         self.assertEqual(
             profiles.ORDER,
-            ["core", "lean", "coder", "assistant", "balanced", "autonomous", "full", "evolve", "opencode", "enterprise"],
+            ["core", "lean", "coder", "assistant", "balanced", "autonomous", "full", "evolve", "opencode", "enterprise", "pure"],
         )
 
         # Save in YAML (via stdlib fallback by hiding `yaml` module)
@@ -595,6 +595,76 @@ class TestProfilesUpgrades(CapCase):
         )
         for harness, items in grouped.items():
             self.assertTrue(len(items) > 0, f"expected capabilities for {harness}")
+
+    def test_pure_profile_minimal_no_extensions_skills_templates_context_or_overlay(self):
+        # Load & alias checks
+        pure = profiles.load_profile("pure")
+        self.assertEqual(pure["name"], "pure")
+        self.assertEqual(pure["tools"], "read,bash,edit,write")
+        self.assertIs(pure["pi_extensions"], False)
+        self.assertIs(pure["omni_plugins_pi"], False)
+        self.assertIs(pure["mcp"], False)
+        self.assertIs(pure["skills"], False)
+        self.assertIs(pure["prompt_templates"], False)
+        self.assertIs(pure["context_files"], False)
+        self.assertTrue(pure["ignore_overlay"])
+        self.assertEqual(pure["capabilities"], [])
+        for alias in ("bare", "zero", "naked"):
+            self.assertEqual(profiles.load_profile(alias)["name"], "pure")
+
+        desc = "\n".join(profiles.describe_profile("pure"))
+        self.assertIn("disabled:", desc)
+        self.assertIn("skills", desc)
+        self.assertIn("pi_extensions", desc)
+
+        # Populate project/agent resources and a global capability overlay
+        (self.dir / "AGENTS.md").write_text("# Project instructions\n", encoding="utf-8")
+        sk = self.agent / "skills" / "demo-skill"
+        sk.mkdir(parents=True, exist_ok=True)
+        (sk / "SKILL.md").write_text("---\nname: demo-skill\ndescription: demo\n---\nBody\n", encoding="utf-8")
+        pr = self.agent / "prompts"
+        pr.mkdir(parents=True, exist_ok=True)
+        (pr / "demo.md").write_text("Hello template", encoding="utf-8")
+        (self.agent / "omni-capabilities.json").write_text(
+            json.dumps({"todo": True, "extensions": True, "mcp": True}),
+            encoding="utf-8",
+        )
+
+        s = self.session(profile="pure")
+        try:
+            self.assertEqual(s.active_tool_names, ["read", "bash", "edit", "write"])
+            self.assertTrue(s.opts.no_extensions)
+            self.assertTrue(s.opts.no_skills)
+            self.assertTrue(s.opts.no_prompt_templates)
+            self.assertTrue(s.opts.no_context_files)
+            self.assertEqual(s.skills, [])
+            self.assertEqual(s.templates, [])
+            self.assertEqual(s.context_files, [])
+            self.assertEqual(s.caps.enabled, [])
+            self.assertIsNone(s.mcp)
+
+            # Switching to lean restores skills, templates, context files, grep/find/ls, and global overlay
+            s.switch_profile("lean")
+            self.assertFalse(s.opts.no_skills)
+            self.assertFalse(s.opts.no_prompt_templates)
+            self.assertFalse(s.opts.no_context_files)
+            self.assertTrue(any(k.name == "demo-skill" for k in s.skills))
+            self.assertTrue(any(t.name == "demo" for t in s.templates))
+            self.assertTrue(len(s.context_files) >= 1)
+            self.assertIn("grep", s.active_tool_names)
+            self.assertIn("todo", s.caps.enabled)
+
+            # Switching back to pure strips everything down cleanly again
+            s.switch_profile("pure")
+            self.assertEqual(s.active_tool_names, ["read", "bash", "edit", "write"])
+            self.assertEqual(s.skills, [])
+            self.assertEqual(s.templates, [])
+            self.assertEqual(s.context_files, [])
+            self.assertEqual(s.caps.enabled, [])
+            self.assertTrue(s.opts.no_extensions)
+            self.assertIsNone(s.mcp)
+        finally:
+            s.shutdown()
 
 
 class TestParityReporter(CapCase):

@@ -582,7 +582,20 @@ def stream_google(model, context, options) -> Iterator[Dict[str, Any]]:
     yield {"type": "done", "message": b.message()}
 
 
-def antigravity_wire_model(model_id: str, level: Optional[str]) -> str:
+def antigravity_wire_model(model_id: str, level: Optional[str], wire_variants: Optional[Dict[str, str]] = None) -> str:
+    if isinstance(wire_variants, dict) and wire_variants:
+        lvl = (level or "medium").lower()
+        if lvl != "off":
+            if lvl in wire_variants:
+                return str(wire_variants[lvl])
+            if lvl == "max" and "xhigh" in wire_variants:
+                return str(wire_variants["xhigh"])
+            if lvl in ("xhigh", "max") and "high" in wire_variants:
+                return str(wire_variants["high"])
+        for cand in ("low", "medium", "default"):
+            if cand in wire_variants:
+                return str(wire_variants[cand])
+        return str(next(iter(wire_variants.values())))
     mid = ANTIGRAVITY_RENAMES.get(model_id, model_id)
     if mid in ANTIGRAVITY_SUFFIXED:
         suffix = ANTIGRAVITY_SUFFIX.get(level or 'medium', 'medium') if level and level != 'off' else 'low'
@@ -592,18 +605,23 @@ def antigravity_wire_model(model_id: str, level: Optional[str]) -> str:
     return mid
 
 
+def _ag_ua() -> str:
+    from .oauth import antigravity_user_agent
+    return antigravity_user_agent()
+
+
 def stream_antigravity(model, context, options) -> Iterator[Dict[str, Any]]:
     import os
     key = options.get("apiKey") or ""
     base = (model.get("baseUrl") or "https://daily-cloudcode-pa.googleapis.com").rstrip("/")
     headers = {"Authorization": f"Bearer {key}",
-               "User-Agent": "antigravity/hub/2.26.0 (aidev_client; os_type=windows; arch=amd64; cl=1005016104)",
+               "User-Agent": _ag_ua(),
                **(options.get("headers") or {})}
     level = options.get("reasoning")
     request = _gemini_request(model, context, options)
     request["generationConfig"].pop("thinkingConfig", None)  # thinking level is encoded in the wire model name
     payload = {"project": options.get("projectId") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "aicode-consumers",
-               "model": antigravity_wire_model(model["id"], level), "request": request}
+               "model": antigravity_wire_model(model["id"], level, model.get("wireVariants")), "request": request}
     b = _Builder(model)
     yield {"type": "start"}
     try:
