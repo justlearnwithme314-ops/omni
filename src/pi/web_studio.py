@@ -942,9 +942,14 @@ $('pickProfile').onchange=e=>api('/api/studio/profile',{name:e.target.value}).th
 $('pickThinking').onchange=e=>api('/api/studio/thinking',{level:e.target.value});
 $('cmdPalette').onclick=()=>chooser('Command Palette',commands.map(c=>({name:c.name,label:'/'+c.name,sub:c.description})),
  c=>{box.value='/'+c.name+' ';box.focus()},'Search slash commands');
-$('pickModel').onclick=()=>api('/api/models').then(r=>chooser('Model',r.models.map(m=>({key:m.key,label:m.name,cur:m.key===r.current,
- sub:m.key+(m.images?' · images':'')+(m.reasoning?' · reasoning':'')})),
- m=>api('/api/model',{key:m.key}).then(x=>{if(!x.ok)handle({type:'notice',level:'error',message:x.error})}),'Filter models'));
+$('pickModel').onclick=()=>{
+ const openM=(refresh=false)=>api('/api/models'+(refresh?'?refresh=1':'')).then(r=>{
+  chooser('Model',[{refresh:1,label:'↻ Refresh available models (live fetch)',sub:'Query signed-in providers & update catalog'}].concat(r.models.map(m=>({key:m.key,label:m.name,cur:m.key===r.current,
+   sub:m.key+(m.images?' · images':'')+(m.reasoning?' · reasoning':'')+(m.wireVariants?' · dynamic':'')})),),
+  m=>{if(m.refresh){openM(true);return}api('/api/model',{key:m.key}).then(x=>{if(!x.ok)handle({type:'notice',level:'error',message:x.error})})},'Filter models');
+ });
+ openM(false);
+};
 $('pickSession').onclick=()=>api('/api/sessions').then(r=>chooser('Sessions',[{new:1,label:'+ New session',sub:''}].concat(r.sessions.map(x=>({path:x.path,cur:x.current,
  label:x.name||x.first||'(empty)',sub:new Date(x.mtime*1000).toLocaleString()+' · '+x.messages+' messages'}))),
  x=>api('/api/session',x.new?{action:'new'}:{action:'resume',path:x.path}).then(y=>{if(!y.ok)handle({type:'notice',level:'error',message:y.error||'could not switch'})}),'Filter sessions'));

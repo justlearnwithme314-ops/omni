@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     a("--no-mcp", action="store_true", help="do not connect MCP servers")
     a("--no-omni-plugins", action="store_true", help="do not load extensions from Omni's plugins/pi folder")
     a("--profile", help="profile from profiles/*.json or ~/.omni/profiles (core, lean, coder, assistant, balanced, "
-                        "autonomous, full; aliases: pi, omp, hermes, openclaw)")
+                        "autonomous, full, evolve, opencode, enterprise, pure; aliases: pi, omp, hermes, openclaw, bare)")
     a("--capabilities", help="exact module list for this run, e.g. todo,ask,fetch ('' = none); overrides the profile")
     a("--list-profiles", action="store_true")
     a("-v", "--version", action="store_true")

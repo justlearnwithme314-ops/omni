@@ -226,6 +226,21 @@ class Commands:
     def cmd_model(self, args: str) -> None:
         s = self.s
         if args:
+            parts = args.split()
+            if parts[0].lower() == "refresh":
+                prov = parts[1] if len(parts) > 1 else None
+                self.port.notify(f"Refreshing {prov or 'signed-in provider'} models…", "info")
+                rep = s.refresh_models(providers=[prov] if prov else None, force=True)
+                updated = rep.get("updated") or []
+                errors = rep.get("errors") or {}
+                if updated:
+                    summary = ", ".join(f"{u['provider']} ({u['count']})" for u in updated)
+                    self.port.notify(f"Refreshed models: {summary}", "success")
+                elif errors:
+                    self.port.notify("Refresh failed: " + "; ".join(f"{k}: {v}" for k, v in errors.items()), "error")
+                else:
+                    self.port.notify("No signed-in providers refreshed (or running offline).", "info")
+                return
             m = s.registry.resolve(args)
             if not m:
                 self.port.notify(f"Unknown model: {args}", "error")
@@ -236,12 +251,18 @@ class Commands:
         # Two steps, so every provider is visible at once (a flat list buries small providers under big ones):
         # 1) providers - current first, then signed-in, then the rest;  2) that provider's models.  Esc goes back.
         from .ai import oauth
-        by_provider: Dict[str, List[Dict[str, Any]]] = {}
-        for m in s.registry.all():
-            by_provider.setdefault(m["provider"], []).append(m)
+
+        def _grouped():
+            by_p: Dict[str, List[Dict[str, Any]]] = {}
+            for m in s.registry.all():
+                by_p.setdefault(m["provider"], []).append(m)
+            return by_p
+
+        by_provider = _grouped()
         authed = {p: s.auth.has_auth(p) for p in by_provider}  # once per provider, not per row
         cur = s.model["provider"] if s.model else None
         providers = sorted(by_provider, key=lambda p: (p != cur, not authed[p], p == "faux", p))
+        auto_refreshed: set = set()
 
         def provider_label(p: str) -> str:
             n = len(by_provider[p])
@@ -260,17 +281,30 @@ class Commands:
                 return
             pick_provider = pi
             prov = providers[pi]
-            models = sorted(by_provider[prov], key=lambda m: m.get("name") or m["id"])
-            labels = [("● " if model_key(m) == model_key(s.model) else "  ") + m["id"] +
-                      (f"   {m['name']}" if m.get("name") and m["name"] != m["id"] else "") for m in models]
-            labels.append("  ← back to providers")
-            title = f"{prov} models" + ("" if authed[prov] else f" (not signed in: /login {prov})")
-            mi = self.port.select(title, labels, initial=next((i for i, m in enumerate(models)
-                                                               if model_key(m) == model_key(s.model)), 0))
-            if mi is None or mi >= len(models):
-                continue  # esc / back -> provider list
-            chosen = models[mi]
-            break
+            if authed[prov] and prov != "faux" and prov not in auto_refreshed:
+                auto_refreshed.add(prov)
+                try:
+                    s.refresh_models(providers=[prov], force=False)
+                except Exception:
+                    pass
+                by_provider = _grouped()
+
+            while True:
+                models = sorted(by_provider.get(prov, []), key=lambda m: m.get("name") or m["id"])
+                labels = [("● " if model_key(m) == model_key(s.model) else "  ") + m["id"] +
+                          (f"   {m['name']}" if m.get("name") and m["name"] != m["id"] else "") for m in models]
+                back_idx = len(labels)
+                labels.append("  ← back to providers")
+                title = f"{prov} models" + ("" if authed[prov] else f" (not signed in: /login {prov})")
+                mi = self.port.select(title, labels, initial=next((i for i, m in enumerate(models)
+                                                                   if model_key(m) == model_key(s.model)), 0))
+                if mi is None or mi == back_idx:
+                    chosen = None
+                    break  # esc / back -> provider list
+                chosen = models[mi]
+                break
+            if chosen is not None:
+                break
         if not authed[chosen["provider"]]:
             self.port.notify(f"{model_key(chosen)} has no credentials yet; run /login {chosen['provider']}.", "warning")
         s.set_model(chosen)
@@ -376,11 +410,22 @@ class Commands:
         who = cred.get("email") or cred.get("orgName") or ""
         self.port.notify(f"Signed in to {oauth.PROVIDERS[prov].name}" + (f" as {who}" if who else "") +
                          f". Token saved to {self.s.auth.path} (refreshed automatically).", "success")
+        # like OMP: ask the account which models it can use now, so the first model picked is one it serves
+        if hasattr(self.s, "refresh_models"):
+            self.port.notify("Loading the models this account can use...", "info")
+            try:
+                rep = self.s.refresh_models(providers=[prov], force=True)
+            except Exception as e:
+                rep = {"errors": {prov: str(e)}}
+            err = (rep.get("errors") or {}).get(prov)
+            if err:
+                self.port.notify(f"Could not load {prov}'s model list ({err}); /model refresh {prov} tries again.", "warning")
         self._pick_model_for(prov)
 
     def _pick_model_for(self, prov: str) -> None:
         s = self.s
-        if not s.model or not s.auth.has_auth(s.model["provider"]):
+        stale = s.model is not None and s.model["provider"] == prov and s.registry.find(prov, s.model["id"]) is None
+        if not s.model or stale or not s.auth.has_auth(s.model["provider"]):
             cands = [m for m in s.registry.all() if m["provider"] == prov]
             if cands:
                 s.set_model(cands[0])

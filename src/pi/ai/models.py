@@ -133,23 +133,82 @@ def resolve_config_value(value: Optional[str]) -> Optional[str]:
     return out
 
 
+# providers whose discovered roster replaces the bundled list (see ModelRegistry._merge_discovered)
+AUTHORITATIVE_DISCOVERY = {"google-antigravity"}
+
+
 class ModelRegistry:
     """Built-in catalog + `<agent-dir>/models.json` + extension-registered providers."""
 
     def __init__(self, agent_dir: Path):
         self.agent_dir = Path(agent_dir)
         self.extension_providers: Dict[str, Dict[str, Any]] = {}
+        self.discovered_providers: Dict[str, List[Dict[str, Any]]] = {}
         self.virtual: Dict[str, Dict[str, Any]] = {}   # "provider/id" -> virtual model (extension router)
         self.models: List[Dict[str, Any]] = []
         self.provider_overrides: Dict[str, Dict[str, Any]] = {}
         self.errors: List[str] = []
         self.reload()
 
+    def set_discovered_models(self, provider: str, models: List[Dict[str, Any]]) -> None:
+        self.discovered_providers[provider] = [dict(m) for m in (models or []) if isinstance(m, dict) and m.get("id")]
+        self.reload()
+
+    @staticmethod
+    def _merge_discovered(models: List[Dict[str, Any]], discovered: Dict[str, List[Dict[str, Any]]], source: str) -> List[Dict[str, Any]]:
+        # Like OMP, the account's own roster replaces the bundled list for providers whose model names change per
+        # account and over time: a bundled name the backend does not serve only fails later with a 404.
+        replace = {p for p, items in discovered.items() if p in AUTHORITATIVE_DISCOVERY and items}
+        kept = [m for m in models if m["provider"] not in replace]
+        bundled = {(m["provider"], m["id"]): m for m in models if m["provider"] in replace}
+        by_key = {(m["provider"], m["id"]): dict(m) for m in kept}
+        order = [(m["provider"], m["id"]) for m in kept]
+        for prov, items in discovered.items():
+            base = PROVIDERS.get(prov, {})
+            for raw in items or []:
+                mid = raw.get("id")
+                if not mid:
+                    continue
+                k = (prov, mid)
+                entry = dict(raw)
+                entry.setdefault("provider", prov)
+                entry.setdefault("api", base.get("api") or "openai-completions")
+                entry.setdefault("baseUrl", base.get("baseUrl") or "")
+                entry.setdefault("source", source)
+                prev = by_key.get(k) or (dict(bundled[k]) if k in bundled else None)
+                if prev is not None:
+                    prev_cost = prev.get("cost") or {}
+                    new_cost = entry.get("cost") or {}
+                    if not any(new_cost.get(c) for c in ("input", "output")) and any(prev_cost.get(c) for c in ("input", "output")):
+                        entry["cost"] = prev_cost
+                    merged = {**prev, **entry}
+                    if k not in by_key:
+                        order.append(k)
+                    by_key[k] = merged
+                else:
+                    by_key[k] = entry
+                    order.append(k)
+        return [by_key[k] for k in order]
+
     # -- loading -----------------------------------------------------------------------------------------
     def reload(self) -> None:
         models = [dict(m) for m in BUILTIN_MODELS]
         self.provider_overrides = {}
         self.errors = []
+        try:
+            from .discovery import load_cached_catalog, load_models_store
+            cached = load_cached_catalog(self.agent_dir)
+            hydrated = {
+                p: e["models"] for p, e in cached.items()
+                if isinstance(e, dict) and isinstance(e.get("models"), list) and p not in self.discovered_providers
+            }
+            if hydrated:
+                models = self._merge_discovered(models, hydrated, source="cache")
+            store = load_models_store(self.agent_dir)
+        except Exception:
+            store = {}
+        if self.discovered_providers:
+            models = self._merge_discovered(models, self.discovered_providers, source="discovered")
         path = self.agent_dir / "models.json"
         if path.exists():
             try:
@@ -158,7 +217,10 @@ class ModelRegistry:
             except Exception as e:  # malformed file must not stop startup (Pi warns too)
                 self.errors.append(f"models.json: {e}")
         for name, cfg in self.extension_providers.items():
-            models = self._merge_provider_config(models, {name: cfg}, source="extension")
+            eff_cfg = dict(cfg)
+            if not eff_cfg.get("models") and isinstance(store.get(name), dict) and isinstance(store[name].get("models"), list):
+                eff_cfg["models"] = store[name]["models"]
+            models = self._merge_provider_config(models, {name: eff_cfg}, source="extension")
         for key, vm in self.virtual.items():  # a virtual model hides a physical one with the same provider and id
             models = [m for m in models if f"{m['provider']}/{m['id']}" != key] + [vm]
         self.models = models

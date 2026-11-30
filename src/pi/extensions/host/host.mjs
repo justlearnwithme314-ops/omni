@@ -632,7 +632,17 @@ function modelRegistry() {
     getRole: (role) => roles()[String(role || "").toLowerCase()],
     getApiKey: (model) => rpc("auth.getApiKey", { provider: model?.provider ?? model }),
     getApiKeyForProvider: (provider) => rpc("auth.getApiKey", { provider }),
-    refresh: () => rpc("models.refresh", {}),
+    refresh: async (options = {}) => {
+      const res = await rpc("models.refresh", {
+        force: !!options?.force,
+        providers: Array.isArray(options?.providers) ? options.providers : undefined,
+        allowNetwork: options?.allowNetwork !== false,
+      });
+      return {
+        updated: Array.isArray(res?.updated) ? res.updated : [],
+        errors: new Map(Object.entries(res?.errors || {})),
+      };
+    },
     authStorage: {
       setRuntimeApiKey: (provider, key) => notify("auth.setRuntimeApiKey", { provider, key }),
       removeRuntimeApiKey: (provider) => notify("auth.setRuntimeApiKey", { provider, key: null }),
@@ -963,6 +973,7 @@ function makeAPI(ext) {
       providers.set(name, cfg);
       const serial = plain(cfg) || {};
       if (typeof cfg.streamSimple === "function" || typeof cfg.stream === "function") serial.api = `ext:${name}`;
+      if (typeof cfg.refreshModels === "function") serial.hasRefreshModels = true;
       const oa = cfg.oauth;
       if (oa && typeof oa.login === "function") {  // Pi's custom OAuth provider: login / refreshToken / getApiKey run here
         serial.oauth = { name: oa.name || name, isSubscription: !!oa.isSubscription,
@@ -2002,6 +2013,26 @@ const methods = {
     if (typeof oa?.getApiKey !== "function") return credentials?.access ?? null;
     const key = await oa.getApiKey(credentials);
     return typeof key === "string" ? key : key == null ? null : JSON.stringify(key);
+  },
+  async provider_refresh_models({ name, credential, stored, allowNetwork = true, force = false }) {
+    const cfg = providers.get(name);
+    if (typeof cfg?.refreshModels !== "function") {
+      return { supported: false, models: null, persisted: null };
+    }
+    const ac = new AbortController();
+    let persisted = null;
+    const ctx = {
+      credential: credential || undefined,
+      stored: stored || undefined,
+      allowNetwork: allowNetwork !== false,
+      force: !!force,
+      signal: ac.signal,
+      publish: async (entry) => {
+        persisted = plain(entry?.persist ?? entry);
+      },
+    };
+    const models = await cfg.refreshModels(ctx);
+    return { supported: true, models: plain(models) || [], persisted };
   },
   async report() { return { extensions: extReport(), openclaw: openclawSummary() }; },
   // OpenClaw bridge RPCs

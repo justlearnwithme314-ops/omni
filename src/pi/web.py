@@ -343,9 +343,11 @@ class WebApp:
             self.hub.publish({"type": "reset"})
         return {"ok": bool(ok)}
 
-    def models(self) -> Dict[str, Any]:
+    def models(self, refresh: bool = False, provider: Optional[str] = None) -> Dict[str, Any]:
         from .ai import model_key
         s, signed = self.session, {}
+        if refresh and hasattr(s, "refresh_models"):
+            s.refresh_models(providers=[provider] if provider else None, force=True)
         rows = []
         for m in s.registry.all():
             prov = m["provider"]
@@ -427,7 +429,9 @@ def make_handler(app: WebApp, bridge: Any = None) -> type:
             if u.path == "/api/sessions":
                 return self._json(200, {"sessions": app.sessions()})
             if u.path == "/api/models":
-                return self._json(200, app.models())
+                ref = (q.get("refresh") or [""])[0] in ("1", "true", "yes")
+                prov = (q.get("provider") or [None])[0]
+                return self._json(200, app.models(refresh=ref, provider=prov))
             if u.path == "/api/bridge/panels":
                 return self._json(200, {"panels": app.panels.list()})
             try:
