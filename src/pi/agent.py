@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import os
 import threading
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import resources as res
+from .ai.models import AUTHORITATIVE_DISCOVERY
 from .ai import AbortSignal, AbortedError, AuthStorage, ModelRegistry, ProviderError, THINKING_LEVELS, clamp_thinking, empty_usage, model_key
 from .ai import stream as ai_stream
 from .ai.stream import complete as ai_complete
@@ -990,6 +992,30 @@ class AgentSession:
         ind = self.indirect_tools()
         return {n for n in self.active_tool_names if n in ind}
 
+    def _builtin_antigravity(self, model: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """OMP has one Antigravity provider. A model of the pi-antigravity extension's `antigravity` provider runs on
+        the built-in `google-antigravity` (OMP's sign-in and request) when you are signed in to it, unless the
+        setting `antigravityExtension` is true. The selection is switched for good, with a notice, the first time."""
+        if model.get("provider") != "antigravity" or self.settings.get("antigravityExtension", False):
+            return None
+        if not self.auth.has_auth("google-antigravity"):
+            return None
+        mid = str(model.get("id") or "")
+        same = self.registry.find("google-antigravity", mid)
+        if same is None:
+            base = re.sub(r"-(?:tiered|low|medium|high|xhigh|minimal|thinking)$", "", mid)
+            same = self.registry.find("google-antigravity", base) or next(
+                (m for m in self.registry.all() if m["provider"] == "google-antigravity" and m["id"].startswith(base)), None)
+        if same is None:
+            return None
+        if self.model and model_key(self.model) == model_key(model):
+            self.set_model(same)
+            self._notify({"type": "notice", "level": "info",
+                          "message": f"Using {model_key(same)}: Omni's built-in Antigravity (Oh My Pi's sign-in and requests) "
+                                     f"instead of the pi-antigravity extension's {model_key(model)}. Set "
+                                     "\"antigravityExtension\": true in settings to keep the extension."})
+        return same
+
     def _next_fallback(self, failed: Dict[str, Any], tried: List[str]) -> Optional[Dict[str, Any]]:
         """Model failover (OpenClaw / Hermes): `"fallbackModels": ["provider/id", ...]` in the profile or settings.
         Used when a request fails for good (after retries); the session's chosen model is not changed."""
@@ -1019,6 +1045,9 @@ class AgentSession:
             self._append_message(err)
             return err
         model, level = routed
+        builtin = self._builtin_antigravity(model)
+        if builtin is not None:
+            model, level = builtin, clamp_thinking(builtin, level)
         r = self.emit("before_provider_request", {"payload": context, "model": model}, to_ui=False)
         if isinstance(r, dict) and isinstance(r.get("payload"), dict) and "messages" in r["payload"]:
             context = r["payload"]
@@ -1031,6 +1060,7 @@ class AgentSession:
         max_retries = int(retry.get("maxRetries", 3)) if retry.get("enabled", True) else 0
         attempt = 0
         tried_fallbacks: List[str] = []
+        roster_reloaded = False
         while True:
             api_key = self.auth.get_api_key(model["provider"])
             if not api_key:
@@ -1113,6 +1143,23 @@ class AgentSession:
                             return err
                         model, level = rr
                     continue
+                if (e.status == 404 and not roster_reloaded and not partial["content"] and not self.signal.aborted
+                        and model["provider"] in AUTHORITATIVE_DISCOVERY):
+                    # like OMP's periodic re-discovery: the account's roster changed (a tier was renamed or withdrawn),
+                    # so reload it once and retry with the current name for this model
+                    roster_reloaded = True
+                    try:
+                        self.refresh_models(providers=[model["provider"]], force=True)
+                    except Exception:
+                        pass
+                    fresh = self.registry.find(model["provider"], model["id"])
+                    if fresh is not None and (fresh.get("wireVariants") != model.get("wireVariants")):
+                        self._notify({"type": "notice", "level": "info",
+                                      "message": f"{model_key(model)}: Antigravity's model list changed; retrying with the current one."})
+                        if self.model and model_key(self.model) == model_key(fresh):
+                            self.model = fresh
+                        model, attempt = fresh, 0
+                        continue
                 nxt = self._next_fallback(model, tried_fallbacks) if not partial["content"] and not self.signal.aborted else None
                 if nxt is not None:   # failover: the model is unavailable, carry on with the next one in the list
                     tried_fallbacks.append(model_key(model))

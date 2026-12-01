@@ -168,5 +168,178 @@ class TestRoster(CapCase):
         self.assertTrue(any(l == "warning" and "HTTP 403" in t and "/model refresh google-antigravity" in t for l, t in notes))
 
 
+
+import importlib  # noqa: E402
+st = importlib.import_module("src.pi.ai.stream")
+
+ROSTER2 = {
+    "gemini-3.8-flash-tiered": {"model": "MODEL_PLACEHOLDER_M322", "maxOutputTokens": 65536, "thinkingLevel": 3},
+    "claude-sonnet-5-5-low": {"displayName": "Claude Sonnet 5.5 (Low)", "model": "MODEL_PLACEHOLDER_M403", "maxOutputTokens": 64000, "thinkingLevel": 1},
+    "claude-sonnet-5-5-high": {"displayName": "Claude Sonnet 5.5 (High)", "model": "MODEL_PLACEHOLDER_M405", "maxOutputTokens": 64000, "thinkingLevel": 3},
+}
+SORTS = [{"groups": [{"modelIds": ["claude-sonnet-5-5-low", "claude-sonnet-5-5-high"]}]}]
+TOOL = {"name": "read", "description": "Read a file", "parameters": {"type": "object", "properties": {
+    "path": {"type": "string"}, "mode": {"type": "string", "enum": ["", "fast"]}}}}
+
+
+def convo():
+    return {"systemPrompt": "Be brief.", "tools": [TOOL], "messages": [
+        {"role": "user", "content": "read a.txt", "timestamp": 0},
+        {"role": "assistant", "content": [{"type": "toolCall", "id": "call_1", "name": "read", "arguments": {"path": "a.txt"}},
+                                          {"type": "toolCall", "id": "call_2", "name": "read", "arguments": {"path": "b.txt"}}]},
+        {"role": "toolResult", "toolCallId": "call_1", "toolName": "read", "content": [{"type": "text", "text": "A"}]},
+        {"role": "toolResult", "toolCallId": "call_2", "toolName": "read", "content": [{"type": "text", "text": "B"}]}]}
+
+
+def sse_ok(*_a, **_k):
+    yield {"response": {"candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}]}}
+
+
+class TestOmpRequest(unittest.TestCase):
+    def models(self):
+        return {m["id"]: m for m in discovery.build_antigravity_models(ROSTER2, SORTS)}
+
+    def test_roster_is_not_limited_to_recommended_and_keeps_tier_constants(self):
+        built = self.models()
+        self.assertEqual(sorted(built), ["claude-sonnet-5-5", "gemini-3.8-flash"])      # the tiered Flash is kept
+        self.assertEqual(built["claude-sonnet-5-5"]["wireProfiles"]["claude-sonnet-5-5-high"],
+                         {"modelEnum": "MODEL_PLACEHOLDER_M405", "maxOutputTokens": 64000, "thinkingLevel": "HIGH"})
+
+    def test_body_matches_omp(self):
+        m = self.models()["claude-sonnet-5-5"]
+        state = {}
+        body = st.antigravity_request(m, convo(), {"reasoning": "high", "projectId": "proj-1"}, state)
+        self.assertEqual(list(body), ["project", "requestId", "request", "model", "userAgent"])
+        self.assertEqual((body["project"], body["model"], body["userAgent"]), ("proj-1", "claude-sonnet-5-5-high", "antigravity"))
+        req = body["request"]
+        self.assertEqual(req["systemInstruction"], {"role": "user", "parts": [{"text": "Be brief."}]})
+        self.assertEqual(req["toolConfig"], {"functionCallingConfig": {"mode": "VALIDATED"}})
+        self.assertEqual(req["generationConfig"], {"maxOutputTokens": 64000,
+                                                   "thinkingConfig": {"includeThoughts": True, "thinkingLevel": "HIGH"}})
+        labels = req["labels"]
+        self.assertEqual(list(labels), sorted(labels))                                   # alphabetical, like the client
+        self.assertEqual((labels["model_enum"], labels["used_claude"], labels["used_non_gemini_model"], labels["last_step_index"]),
+                         ("MODEL_PLACEHOLDER_M405", "true", "true", "3"))
+        self.assertTrue(req["sessionId"].startswith("-") and req["sessionId"][1:].isdigit())
+        parts = body["requestId"].split("/")
+        self.assertEqual((parts[0], parts[1], parts[3], parts[4]), ("agent", state["agentId"], state["trajectoryId"], "4"))
+        self.assertEqual(labels["request_id"], f"{state['trajectoryId']}-0")
+        again = st.antigravity_request(m, convo(), {"reasoning": "high", "projectId": "proj-1"}, state)
+        self.assertEqual((again["request"]["labels"]["request_id"], again["requestId"].split("/")[4]),
+                         (f"{state['trajectoryId']}-1", "5"))                            # the step never moves backwards
+        calls = [p for c in req["contents"] for p in c["parts"] if "functionCall" in p]
+        results = [p for c in req["contents"] for p in c["parts"] if "functionResponse" in p]
+        self.assertEqual([p["functionCall"]["id"] for p in calls], ["call_1", "call_2"])     # Claude needs the ids
+        self.assertEqual([p["functionResponse"]["id"] for p in results], ["call_1", "call_2"])
+        self.assertFalse(any("thoughtSignature" in p for p in calls))
+        self.assertEqual(len([c for c in req["contents"] if any("functionResponse" in p for p in c["parts"])]), 1)
+
+    def test_gemini_gets_the_sentinel_on_the_first_call_only_and_no_ids(self):
+        body = st.antigravity_request(self.models()["gemini-3.8-flash"], convo(), {"reasoning": "low", "projectId": "p"})
+        self.assertEqual(body["model"], "gemini-3.8-flash-tiered")
+        self.assertEqual(body["request"]["generationConfig"]["thinkingConfig"], {"includeThoughts": True, "thinkingLevel": "HIGH"})
+        self.assertEqual((body["request"]["labels"]["used_claude"], body["request"]["labels"]["used_non_gemini_model"]), ("false", "false"))
+        calls = [p for c in body["request"]["contents"] for p in c["parts"] if "functionCall" in p]
+        self.assertEqual([p.get("thoughtSignature") for p in calls], ["skip_thought_signature_validator", None])
+        self.assertFalse(any("id" in p["functionCall"] for p in calls))
+
+    def test_thinking_off_sends_no_thinking_config(self):
+        body = st.antigravity_request(self.models()["claude-sonnet-5-5"], convo(), {"reasoning": "off", "projectId": "p"})
+        self.assertNotIn("thinkingConfig", body["request"]["generationConfig"])
+
+    def test_empty_enum_values_are_dropped_for_google(self):
+        self.assertEqual(st.gemini_schema(TOOL["parameters"])["properties"]["mode"]["enum"], ["fast"])
+        self.assertNotIn("enum", st.gemini_schema({"type": "integer", "enum": [1, 2]}))
+        self.assertNotIn("enum", st.gemini_schema({"type": "string", "enum": [""]}))
+
+    def test_structured_key_is_accepted(self):
+        seen = {}
+
+        def fake_sse(url, headers, body, signal, on_response=None):
+            seen.update(url=url, auth=headers["Authorization"], project=body["project"])
+            yield from sse_ok()
+        with mock.patch.object(st, "_sse", fake_sse), mock.patch.dict(os.environ, {"OMNI_OFFLINE": "1"}):
+            events = list(st.stream_antigravity(self.models()["gemini-3.8-flash"],
+                                                {"systemPrompt": "", "messages": [{"role": "user", "content": "hi", "timestamp": 0}]},
+                                                {"apiKey": json.dumps({"token": "TKN", "projectId": "pp"})}))
+        self.assertEqual((seen["auth"], seen["project"]), ("Bearer TKN", "pp"))
+        self.assertTrue(seen["url"].endswith("/v1internal:streamGenerateContent?alt=sse"))
+        self.assertEqual(events[-1]["message"]["content"][0]["text"], "ok")
+
+    def test_endpoint_fails_over_before_anything_is_shown(self):
+        calls = []
+
+        def flaky(url, headers, body, signal, on_response=None):
+            calls.append(url)
+            if "sandbox" not in url:
+                raise st.ProviderError("503 unavailable", status=503)
+            yield from sse_ok()
+        st._AG_GOOD_ENDPOINT.clear()
+        self.addCleanup(st._AG_GOOD_ENDPOINT.clear)
+        m = self.models()["gemini-3.8-flash"]
+        ctx = {"messages": [{"role": "user", "content": "hi", "timestamp": 0}]}
+        with mock.patch.object(st, "_sse", flaky), mock.patch.dict(os.environ, {"OMNI_OFFLINE": "1"}):
+            list(st.stream_antigravity(m, ctx, {"apiKey": "t", "projectId": "p"}))
+            self.assertEqual([u.split("//")[1].split("/")[0] for u in calls],
+                             ["daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com"])
+            calls.clear()
+            list(st.stream_antigravity(m, ctx, {"apiKey": "t", "projectId": "p"}))
+        self.assertIn("sandbox", calls[0])                                              # the last good endpoint goes first
+
+        def rate_limited(url, headers, body, signal, on_response=None):
+            raise st.ProviderError("429 exhausted", status=429)
+            yield
+        with mock.patch.object(st, "_sse", rate_limited), mock.patch.dict(os.environ, {"OMNI_OFFLINE": "1"}):
+            with self.assertRaises(st.ProviderError):                                    # a 429 is not an outage
+                list(st.stream_antigravity(m, ctx, {"apiKey": "t", "projectId": "p"}))
+
+
+class TestExtensionModelsUseTheBuiltIn(CapCase):
+    def test_antigravity_extension_model_switches_to_google_antigravity(self):
+        s = self.session(profile="tcoder")
+        s.registry.set_discovered_models("google-antigravity", discovery.build_antigravity_models(ROSTER2, SORTS))
+        s.registry.register_provider("antigravity", {"api": "faux", "baseUrl": "x", "apiKey": "k", "models": [{"id": "gemini-3.8-flash"}]})
+        ext_model = s.registry.find("antigravity", "gemini-3.8-flash")
+        s.set_model(ext_model)
+        with mock.patch.object(s.auth, "has_auth", side_effect=lambda p: p in ("google-antigravity", "antigravity", "faux")):
+            got = s._builtin_antigravity(ext_model)
+            self.assertEqual((got["provider"], got["id"]), ("google-antigravity", "gemini-3.8-flash"))
+            self.assertEqual(s.model["provider"], "google-antigravity")                # switched for good
+            with mock.patch.object(s.settings, "get", side_effect=lambda k, d=None: True if k == "antigravityExtension" else d):
+                self.assertIsNone(s._builtin_antigravity(ext_model))                   # opted out
+        with mock.patch.object(s.auth, "has_auth", return_value=False):
+            self.assertIsNone(s._builtin_antigravity(ext_model))
+
+
+    def test_a_404_reloads_the_roster_once_and_retries(self):
+        from src.pi.ai import Faux
+        s = self.session(profile="tcoder")
+        old = [{"id": "gem", "name": "Gem", "api": "faux", "reasoning": False, "wireVariants": {"low": "gem-low"}}]
+        new = [{"id": "gem", "name": "Gem", "api": "faux", "reasoning": False, "wireVariants": {"default": "gem-tiered"}}]
+        s.registry.set_discovered_models("google-antigravity", old)
+        s.set_model(s.registry.find("google-antigravity", "gem"))
+        calls = []
+
+        def refresh(providers=None, force=False, allow_network=True):
+            calls.append((providers, force))
+            s.registry.set_discovered_models("google-antigravity", new)
+            return {"updated": [{"provider": "google-antigravity", "count": 1}], "errors": {}}
+        Faux.queue = [{"error": "Requested entity was not found.", "status": 404}, {"text": "fine"}]
+        with mock.patch.object(s, "refresh_models", side_effect=refresh), \
+                mock.patch.object(s.auth, "get_api_key", return_value="k"):
+            s.prompt("hi")
+        last = [e["message"] for e in s.sessions.entries if e["type"] == "message" and e["message"]["role"] == "assistant"][-1]
+        self.assertEqual(last["content"][0]["text"], "fine")
+        self.assertEqual(calls, [(["google-antigravity"], True)])
+        self.assertEqual(s.model["wireVariants"], {"default": "gem-tiered"})
+
+        Faux.queue = [{"error": "Requested entity was not found.", "status": 404}]
+        with mock.patch.object(s, "refresh_models", side_effect=refresh), \
+                mock.patch.object(s.auth, "get_api_key", return_value="k"):
+            s.prompt("again")                                                         # roster unchanged: report it
+        last = [e["message"] for e in s.sessions.entries if e["type"] == "message" and e["message"]["role"] == "assistant"][-1]
+        self.assertEqual(last["stopReason"], "error")
+
+
 if __name__ == "__main__":
     unittest.main()
