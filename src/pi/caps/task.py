@@ -348,7 +348,7 @@ def _tools(session: Any) -> Dict[str, ToolDef]:
             "prompt": {"type": "string"}, "read_only": {"type": "boolean"},
             "agent": {"type": "string", "description": "name of a defined agent (optional)"},
             "model": {"type": "string", "description": "model role or id for this subagent (optional)"},
-            "isolation": {"type": "string", "enum": ["", "worktree"], "description": "optional 'worktree' to run subagent in an isolated git worktree"},
+            "isolation": {"type": "string", "enum": ["worktree"], "description": "'worktree' runs the subagent in an isolated git worktree; omit it to share this folder"},
             "tasks": {"type": "array", "description": "instead of one prompt: up to 6 independent tasks run in parallel, "
                       "each {prompt, description?, read_only?, agent?, model?}",
                       "items": {"type": "object", "properties": {"prompt": {"type": "string"}, "description": {"type": "string"},

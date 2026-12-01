@@ -199,6 +199,26 @@ def _recommended_ids(agent_model_sorts: Any) -> Optional[set]:
     return ids or None
 
 
+# OMP `antigravityWireProfileOf`: fetchAvailableModels `thinkingLevel` -> wire thinkingConfig.thinkingLevel
+_ANTIGRAVITY_THINKING_LEVELS = {1: "LOW", 2: "MEDIUM", 3: "HIGH"}
+
+
+def antigravity_wire_profile(info: Dict[str, Any]) -> Dict[str, Any]:
+    """The request constants the native client takes from one roster row: the `model_enum` label, the fixed output
+    cap and the SKU's thinking setting (empty when the row has none)."""
+    out: Dict[str, Any] = {}
+    if isinstance(info.get("model"), str) and info["model"]:
+        out["modelEnum"] = info["model"]
+    if isinstance(info.get("maxOutputTokens"), (int, float)) and info["maxOutputTokens"] > 0:
+        out["maxOutputTokens"] = int(info["maxOutputTokens"])
+    lvl = _ANTIGRAVITY_THINKING_LEVELS.get(info.get("thinkingLevel")) if isinstance(info.get("thinkingLevel"), int) else None
+    if lvl:
+        out["thinkingLevel"] = lvl
+    if isinstance(info.get("thinkingBudget"), (int, float)):
+        out["thinkingBudget"] = int(info["thinkingBudget"])
+    return out
+
+
 def build_antigravity_models(
     raw_models: Dict[str, Any],
     agent_model_sorts: Any = None,
@@ -233,6 +253,7 @@ def build_antigravity_models(
             g = groups.setdefault(public_id, {
                 "id": public_id,
                 "variants": {},
+                "profiles": {},
                 "unsuffixed": None,
                 "display_names": [],
                 "supports_thinking": None,
@@ -257,15 +278,18 @@ def build_antigravity_models(
             elif info_dict.get("supportsImages") is True and g["supports_images"] is None:
                 g["supports_images"] = True
 
+            profile = antigravity_wire_profile(info_dict)
+            if profile:
+                g["profiles"][rid] = profile
             if lvl:
                 g["variants"][lvl] = rid
             elif is_unsuffixed and g["unsuffixed"] is None:
                 g["unsuffixed"] = rid
         return groups
 
-    groups = _collect(rec_ids)
-    if not groups and rec_ids is not None:
-        groups = _collect(None)
+    # OMP lists every row that is not disabled, internal or denylisted; "recommended" only orders Antigravity's own
+    # picker, and filtering by it hides models the account can use (e.g. gemini-3.8-flash-tiered)
+    groups = _collect(None)
 
     models: List[Dict[str, Any]] = []
     for public_id in sorted(groups):
@@ -293,6 +317,7 @@ def build_antigravity_models(
             "maxTokens": int(g["max_tokens"] or 65_536),
             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
             "wireVariants": variants,
+            **({"wireProfiles": g["profiles"]} if g["profiles"] else {}),
             "source": "discovered",
         })
     return models

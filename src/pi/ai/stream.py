@@ -474,6 +474,12 @@ def gemini_schema(s: Any) -> Any:
             out[k] = [gemini_schema(x) for x in v]
         elif k == "format" and v not in ("enum", "date-time"):
             continue
+        elif k == "enum":
+            # Google's Schema takes a non-empty list of non-empty strings: "" is rejected ("enum[0]: cannot be empty"),
+            # and an enum of other types is dropped (OMP's dropUnsupportedEnum) while the node keeps its type
+            vals = [x for x in v if isinstance(x, str) and x != ""] if isinstance(v, list) else []
+            if vals and isinstance(v, list) and all(isinstance(x, str) for x in v):
+                out[k] = vals
         else:
             out[k] = v
     if out.get("type") == "object" and "properties" not in out:
@@ -481,7 +487,10 @@ def gemini_schema(s: Any) -> Any:
     return out
 
 
-def _gemini_contents(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _gemini_contents(messages: List[Dict[str, Any]], part_ids: bool = False, signatures: str = "all") -> List[Dict[str, Any]]:
+    """`part_ids`: put the call id on functionCall / functionResponse (OMP `supportsFunctionPartId`: Claude and GPT-OSS
+    behind Cloud Code Assist require it). `signatures`: where an unsigned call gets the bypass sentinel - "all" (public
+    Gemini), "first" (Cloud Code Assist Gemini: only the first call of a turn) or "none" (non-Gemini models)."""
     out: List[Dict[str, Any]] = []
     names: Dict[str, str] = {}
     for m in messages:
@@ -496,19 +505,29 @@ def _gemini_contents(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 out.append({"role": "user", "parts": parts})
         elif m["role"] == "assistant":
             parts = []
+            first_call = True
             for b in m["content"]:
                 if b["type"] == "text" and b.get("text"):
                     parts.append({"text": b["text"]})
                 elif b["type"] == "toolCall":
                     names[b["id"]] = b["name"]
-                    parts.append({"functionCall": {"name": b["name"], "args": b.get("arguments") or {}},
-                                  "thoughtSignature": b.get("thoughtSignature") or "skip_thought_signature_validator"})
+                    call: Dict[str, Any] = {"name": b["name"], "args": b.get("arguments") or {}}
+                    if part_ids:
+                        call["id"] = b["id"]
+                    part = {"functionCall": call}
+                    sig = b.get("thoughtSignature") or (
+                        "skip_thought_signature_validator" if signatures == "all" or (signatures == "first" and first_call) else None)
+                    if sig:
+                        part["thoughtSignature"] = sig
+                    first_call = False
+                    parts.append(part)
             if parts:
                 out.append({"role": "model", "parts": parts})
         elif m["role"] == "toolResult":
             text = _text_of(m["content"])
-            part = {"functionResponse": {"name": m.get("toolName") or names.get(m["toolCallId"], "tool"),
-                                         "response": {"error": text} if m.get("isError") else {"output": text}}}
+            part = {"functionResponse": {"name": names.get(m["toolCallId"]) or m.get("toolName") or "tool",
+                                         "response": {"error": text} if m.get("isError") else {"output": text},
+                                         **({"id": m["toolCallId"]} if part_ids else {})}}
             parts = [part] + [{"inlineData": {"mimeType": b["mimeType"], "data": b["data"]}}
                               for b in _blocks(m["content"]) if b["type"] == "image"]
             if out and out[-1]["role"] == "user" and all("functionResponse" in p or "inlineData" in p for p in out[-1]["parts"]):
@@ -610,28 +629,164 @@ def _ag_ua() -> str:
     return antigravity_user_agent()
 
 
+ANTIGRAVITY_ENDPOINTS = ("https://daily-cloudcode-pa.googleapis.com", "https://daily-cloudcode-pa.sandbox.googleapis.com")
+# OMP `ANTIGRAVITY_MODEL_WIRE_PROFILES`: offline fallback for SKUs without a discovered profile
+ANTIGRAVITY_FALLBACK_PROFILES = {
+    "gemini-3.5-flash-extra-low": {"modelEnum": "MODEL_PLACEHOLDER_M187", "maxOutputTokens": 65536},
+    "gemini-3.5-flash-low": {"modelEnum": "MODEL_PLACEHOLDER_M20", "maxOutputTokens": 65536},
+    "gemini-3-flash-agent": {"modelEnum": "MODEL_PLACEHOLDER_M132", "maxOutputTokens": 65536},
+    "gemini-3.1-pro-low": {"modelEnum": "MODEL_PLACEHOLDER_M36", "maxOutputTokens": 65535},
+    "gemini-pro-agent": {"modelEnum": "MODEL_PLACEHOLDER_M16", "maxOutputTokens": 65535},
+    "claude-sonnet-4-6": {"maxOutputTokens": 64000},
+    "claude-opus-4-6-thinking": {"maxOutputTokens": 64000},
+}
+_AG_SESSIONS: Dict[str, Dict[str, Any]] = {}       # conversation -> OMP's AntigravityProviderSessionState
+_AG_LOCK = threading.Lock()
+_AG_GOOD_ENDPOINT: Dict[str, str] = {}
+
+
+def _ag_class(model_id: str) -> str:
+    m = model_id.lower()
+    return "anthropic" if "claude" in m else "gemini" if "gemini" in m else "other"
+
+
+def _ag_first_user_text(context: Dict[str, Any]) -> str:
+    for m in context.get("messages") or []:
+        if m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, str):
+                return c
+            if isinstance(c, list):
+                return next((b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text"), "")
+            return ""
+    return ""
+
+
+def _ag_signed_decimal(text: Optional[str] = None) -> str:
+    import hashlib
+    import secrets
+    if text and text.strip():
+        value = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:8], "big") & ((1 << 63) - 1)
+    else:
+        value = secrets.randbelow(9_000_000_000_000_000_000)
+    return f"-{value}"
+
+
+def antigravity_envelope(model: Dict[str, Any], context: Dict[str, Any], profile: Optional[Dict[str, Any]],
+                         state: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """OMP `buildAntigravityRequestEnvelope`: sessionId, `agent/<agentId>/<ts>/<trajectoryId>/<step>` requestId and
+    labels in alphabetical order, advancing the conversation's state (the step never moves backwards)."""
+    steps = max(1, len(context.get("messages") or []))
+    index = 0
+    if state is not None:
+        state.setdefault("agentId", str(uuid.uuid4()))
+        state.setdefault("trajectoryId", str(uuid.uuid4()))
+        state.setdefault("sessionId", _ag_signed_decimal())
+        state["stepIndex"] = max(steps, int(state.get("stepIndex") or 0) + 1)
+        index = int(state.get("requestCount") or 0)
+        state["requestCount"] = index + 1
+    agent_id = (state or {}).get("agentId") or str(uuid.uuid4())
+    trajectory = (state or {}).get("trajectoryId") or str(uuid.uuid4())
+    session_id = (state or {}).get("sessionId") or _ag_signed_decimal(_ag_first_user_text(context))
+    step = (state or {}).get("stepIndex") or steps
+    is_claude = _ag_class(model["id"]) == "anthropic"
+    labels: Dict[str, str] = {"cascade_id": agent_id}
+    if (state or {}).get("lastExecutionId"):
+        labels["last_execution_id"] = state["lastExecutionId"]
+    labels["last_step_index"] = str(step - 1)
+    if profile and profile.get("modelEnum"):
+        labels["model_enum"] = profile["modelEnum"]
+    labels["request_id"] = f"{trajectory}-{index}"
+    labels["root_cascade_id"] = agent_id
+    labels["trajectory_id"] = trajectory
+    labels["used_claude"] = labels["used_claude_conservative"] = "true" if is_claude else "false"
+    labels["used_non_gemini_model"] = "false" if _ag_class(model["id"]) == "gemini" else "true"
+    return {"sessionId": session_id, "requestId": f"agent/{agent_id}/{int(time.time() * 1000)}/{trajectory}/{step}",
+            "labels": labels}
+
+
+def antigravity_request(model: Dict[str, Any], context: Dict[str, Any], options: Dict[str, Any],
+                        state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The body OMP's `buildRequest(..., isAntigravity=true)` sends to `v1internal:streamGenerateContent`."""
+    level = options.get("reasoning")
+    wire = antigravity_wire_model(model["id"], level, model.get("wireVariants"))
+    request = _gemini_request(model, context, options)
+    cls = _ag_class(model["id"])
+    request["contents"] = _gemini_contents(context["messages"], part_ids=cls != "gemini",
+                                           signatures="first" if cls == "gemini" else "none")
+    gen = request.pop("generationConfig", {}) or {}
+    if "systemInstruction" in request:                         # Antigravity tags it with role "user", like its client
+        request["systemInstruction"] = {"role": "user", **request["systemInstruction"]}
+    if request.get("tools"):
+        request["toolConfig"] = {"functionCallingConfig": {"mode": "VALIDATED"}}
+    if _ag_class(model["id"]) == "anthropic":                  # Claude on Antigravity always takes VALIDATED
+        request["toolConfig"] = {"functionCallingConfig": {"mode": "VALIDATED"}}
+    profile = (model.get("wireProfiles") or {}).get(wire) or ANTIGRAVITY_FALLBACK_PROFILES.get(wire)
+    if profile and profile.get("maxOutputTokens"):
+        gen["maxOutputTokens"] = int(profile["maxOutputTokens"])
+    thinking = gen.pop("thinkingConfig", None)
+    if model.get("reasoning") and level and level != "off":
+        # a tier SKU fixes its own thinking strength (the effort only chose the SKU): send it the way it advertises
+        if profile and profile.get("thinkingLevel"):
+            gen["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": profile["thinkingLevel"]}
+        elif profile and profile.get("thinkingBudget") is not None:
+            gen["thinkingConfig"] = {"includeThoughts": True, "thinkingBudget": profile["thinkingBudget"]}
+        elif not model.get("wireVariants") and thinking:
+            gen["thinkingConfig"] = thinking                   # a single SKU: the effort sets the budget
+    env = antigravity_envelope(model, context, profile, state)
+    request["labels"] = env["labels"]
+    if gen:
+        request["generationConfig"] = gen
+    request["sessionId"] = env["sessionId"]
+    return {"project": options.get("projectId") or "", "requestId": env["requestId"], "request": request,
+            "model": wire, "userAgent": "antigravity"}
+
+
+def _ag_state(context: Dict[str, Any], options: Dict[str, Any]) -> Dict[str, Any]:
+    key = str(options.get("sessionId") or "") or _ag_signed_decimal(_ag_first_user_text(context) or None)
+    with _AG_LOCK:
+        if len(_AG_SESSIONS) > 200:
+            _AG_SESSIONS.pop(next(iter(_AG_SESSIONS)))
+        return _AG_SESSIONS.setdefault(key, {})
+
+
 def stream_antigravity(model, context, options) -> Iterator[Dict[str, Any]]:
     import os
     key = options.get("apiKey") or ""
-    base = (model.get("baseUrl") or "https://daily-cloudcode-pa.googleapis.com").rstrip("/")
-    headers = {"Authorization": f"Bearer {key}",
-               "User-Agent": _ag_ua(),
-               **(options.get("headers") or {})}
-    level = options.get("reasoning")
-    request = _gemini_request(model, context, options)
-    request["generationConfig"].pop("thinkingConfig", None)  # thinking level is encoded in the wire model name
-    payload = {"project": options.get("projectId") or os.environ.get("GOOGLE_CLOUD_PROJECT") or "aicode-consumers",
-               "model": antigravity_wire_model(model["id"], level, model.get("wireVariants")), "request": request}
+    if key.startswith("{"):                                    # OMP's structured key: {"token", "projectId"}
+        try:
+            parsed = json.loads(key)
+            key = parsed.get("token") or key
+            options = {**options, "projectId": options.get("projectId") or parsed.get("projectId")}
+        except ValueError:
+            pass
+    if not options.get("projectId"):
+        options = {**options, "projectId": os.environ.get("GOOGLE_CLOUD_PROJECT") or ""}
+    # the native Go client sends no Accept and offers gzip; urllib cannot inflate a stream, so it offers identity
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json", "User-Agent": _ag_ua(),
+               "Accept": "*/*", **(options.get("headers") or {})}
+    base = (model.get("baseUrl") or "").rstrip("/")
+    if base and base not in ANTIGRAVITY_ENDPOINTS:
+        endpoints = [base]
+    else:
+        good = _AG_GOOD_ENDPOINT.get("last")
+        endpoints = [good] + [e for e in ANTIGRAVITY_ENDPOINTS if e != good] if good else list(ANTIGRAVITY_ENDPOINTS)
+    payload = antigravity_request(model, context, options, _ag_state(context, options))
     b = _Builder(model)
     yield {"type": "start"}
-    try:
-        yield from _consume_gemini(_sse(f"{base}/v1internal:streamGenerateContent?alt=sse", headers, payload,
-                                        options.get("signal"), on_response=options.get("onResponse")), b, unwrap=True)
-    except ProviderError as e:
-        if e.status not in (404, 405, 501):
-            raise
-        # endpoint without streaming: fall back to the unary call Omni's legacy client uses
-        yield from _antigravity_unary(f"{base}/v1internal:generateContent", headers, payload, b, options)
+    for i, endpoint in enumerate(endpoints):
+        last = i == len(endpoints) - 1
+        try:
+            yield from _consume_gemini(_sse(f"{endpoint}/v1internal:streamGenerateContent?alt=sse", headers, payload,
+                                            options.get("signal"), on_response=options.get("onResponse")), b, unwrap=True)
+            _AG_GOOD_ENDPOINT["last"] = endpoint
+            break
+        except ProviderError as e:
+            if b.content or last or not (e.status is None or e.status >= 500):
+                raise                                          # fail over only before anything was shown, on outages
+        except (urllib.error.URLError, OSError, TimeoutError):
+            if b.content or last:
+                raise
     yield {"type": "done", "message": b.message()}
 
 
