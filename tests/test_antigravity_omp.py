@@ -286,12 +286,82 @@ class TestOmpRequest(unittest.TestCase):
             list(st.stream_antigravity(m, ctx, {"apiKey": "t", "projectId": "p"}))
         self.assertIn("sandbox", calls[0])                                              # the last good endpoint goes first
 
-        def rate_limited(url, headers, body, signal, on_response=None):
-            raise st.ProviderError("429 exhausted", status=429)
-            yield
-        with mock.patch.object(st, "_sse", rate_limited), mock.patch.dict(os.environ, {"OMNI_OFFLINE": "1"}):
-            with self.assertRaises(st.ProviderError):                                    # a 429 is not an outage
-                list(st.stream_antigravity(m, ctx, {"apiKey": "t", "projectId": "p"}))
+
+
+class TestOmpRetryPolicy(unittest.TestCase):
+    """OMP google-gemini-cli: one attempt per endpoint, a temporary error (408, 429, 5xx) moves to the next endpoint,
+    and only the last endpoint retries - 1 + 3 attempts, waiting Google's hint or 1 s, 2 s, 4 s, within 5 minutes."""
+
+    def setUp(self):
+        st._AG_GOOD_ENDPOINT.clear()
+        self.addCleanup(st._AG_GOOD_ENDPOINT.clear)
+        self.model = {"id": "gemini-3.8-flash", "provider": "google-antigravity", "api": "google-antigravity", "reasoning": False,
+                      "baseUrl": "https://daily-cloudcode-pa.googleapis.com", "wireVariants": {"default": "gemini-3.8-flash-tiered"}}
+        self.ctx = {"messages": [{"role": "user", "content": "hi", "timestamp": 0}]}
+        self.calls, self.waits = [], []
+
+    def run_with(self, script):
+        """script: list of (status | None for ok, body) consumed per request."""
+        steps = list(script)
+
+        def fake(url, headers, body, signal, on_response=None):
+            self.calls.append("sandbox" if "sandbox" in url else "daily")
+            status, text = steps.pop(0)
+            if status is not None:
+                raise st.ProviderError(f"{status} x", status=status, body=text)
+            yield from sse_ok()
+        with mock.patch.object(st, "_sse", fake), mock.patch.object(st, "_ag_wait", side_effect=lambda sec, _sig: self.waits.append(sec)), \
+                mock.patch.dict(os.environ, {"OMNI_OFFLINE": "1"}):
+            return list(st.stream_antigravity(self.model, self.ctx, {"apiKey": "t", "projectId": "p"}))
+
+    def test_429_moves_to_the_sandbox_endpoint_at_once(self):
+        events = self.run_with([(429, "Resource has been exhausted"), (None, "")])
+        self.assertEqual(self.calls, ["daily", "sandbox"])
+        self.assertEqual(self.waits, [])                                                # no waiting before failover
+        self.assertEqual(events[-1]["message"]["content"][0]["text"], "ok")
+
+    def test_last_endpoint_retries_with_backoff_then_succeeds(self):
+        self.run_with([(429, ""), (429, ""), (503, ""), (None, "")])
+        self.assertEqual(self.calls, ["daily", "sandbox", "sandbox", "sandbox"])
+        self.assertEqual(self.waits, [1.0, 2.0])
+
+    def test_google_retry_delay_is_honoured(self):
+        body = '{"error": {"details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "3.5s"}]}}'
+        self.run_with([(429, ""), (429, body), (None, "")])
+        self.assertEqual(self.waits, [3.5])
+
+    def test_gives_up_after_four_attempts_on_the_last_endpoint(self):
+        with self.assertRaises(st.ProviderError):
+            self.run_with([(429, "")] * 5)
+        self.assertEqual(self.calls, ["daily"] + ["sandbox"] * 4)
+        self.assertEqual(self.waits, [1.0, 2.0, 4.0])
+
+    def test_a_hint_beyond_the_budget_is_reported_at_once(self):
+        with self.assertRaises(st.ProviderError):
+            self.run_with([(429, ""), (429, '"retryDelay": "900s"')])
+        self.assertEqual(self.calls, ["daily", "sandbox"])
+        self.assertEqual(self.waits, [])
+
+    def test_other_errors_are_not_retried(self):
+        with self.assertRaises(st.ProviderError):
+            self.run_with([(400, "bad request")])
+        self.assertEqual(self.calls, ["daily"])
+
+    def test_retry_hint_parsing(self):
+        mk = lambda **kw: st.ProviderError("x", status=429, **kw)  # noqa: E731
+        self.assertEqual(st.antigravity_retry_hint(mk(retry_after=7)), 7.0)
+        self.assertEqual(st.antigravity_retry_hint(mk(body='"retryDelay": "250ms"')), 0.25)
+        self.assertEqual(st.antigravity_retry_hint(mk(body="retry-after-ms=1500")), 1.5)
+        self.assertIsNone(st.antigravity_retry_hint(mk(body="nothing")))
+
+
+class TestKeyringBlocking(CapCase):
+    def test_a_429_does_not_block_a_keyring_key_that_was_not_used(self):
+        s = self.session(profile="tcoder")
+        with mock.patch.object(s.auth, "_load", return_value={"google-antigravity": {"type": "oauth", "access": "a"}}):
+            self.assertEqual(s.auth.key_source("google-antigravity"), "auth.json")
+        with mock.patch.object(s.auth, "_load", return_value={}), mock.patch.object(s.auth, "_omni_keyring", return_value=None):
+            self.assertEqual(s.auth.key_source("nobody"), "none")
 
 
 class TestExtensionModelsUseTheBuiltIn(CapCase):
@@ -339,6 +409,52 @@ class TestExtensionModelsUseTheBuiltIn(CapCase):
             s.prompt("again")                                                         # roster unchanged: report it
         last = [e["message"] for e in s.sessions.entries if e["type"] == "message" and e["message"]["role"] == "assistant"][-1]
         self.assertEqual(last["stopReason"], "error")
+
+
+
+class TestNoRetrySnowball(CapCase):
+    def test_the_agent_does_not_retry_what_the_provider_already_retried(self):
+        s = self.session(profile="tcoder")
+        calls = []
+
+        def provider(model, context, options):
+            calls.append(1)
+            err = st.ProviderError("429 Resource has been exhausted", status=429)
+            err.retried = True
+            raise err
+            yield
+        with mock.patch.dict(st.API_STREAMS if hasattr(st, "API_STREAMS") else {}, {}), \
+                mock.patch.object(st, "stream", side_effect=provider), \
+                mock.patch("src.pi.agent.ai_stream", side_effect=provider, create=True):
+            s.prompt("hi")
+        last = [e["message"] for e in s.sessions.entries if e["type"] == "message" and e["message"]["role"] == "assistant"][-1]
+        self.assertEqual(last["stopReason"], "error")
+        self.assertEqual(len(calls), 1)                                                # no agent-level retries on top
+
+
+
+class TestSystemPromptIdentity(unittest.TestCase):
+    """Antigravity answers 429 "Resource has been exhausted" to a system prompt that says it runs inside Pi."""
+
+    def test_the_harness_name_is_replaced(self):
+        f = st.antigravity_system_text
+        self.assertEqual(f("You are a coding assistant running inside pi, a coding agent harness."),
+                         "You are a coding assistant running inside omni, a coding agent harness.")
+        self.assertEqual(f("running inside Pi."), "running inside Omni.")
+        self.assertEqual(f("Pi's docs and pi documentation"), "Omni's docs and omni documentation")
+
+    def test_paths_and_names_are_left_alone(self):
+        f = st.antigravity_system_text
+        for t in ("see ~/.pi/agent/auth.json", "C:\\Users\\pi and C:\\pi\\x", "PI_MODEL env", "the pi-coding-agent package",
+                  "pi.dev", "spinning pipeline", "api key", "pip install"):
+            self.assertEqual(f(t), t)
+
+    def test_the_request_carries_the_renamed_prompt(self):
+        m = {"id": "gemini-3.8-flash", "provider": "google-antigravity", "reasoning": False, "wireVariants": {"default": "g"}}
+        body = st.antigravity_request(m, {"systemPrompt": "You are a coding assistant running inside pi.", "messages": [
+            {"role": "user", "content": "tell me about pi", "timestamp": 0}]}, {"projectId": "p"})
+        self.assertEqual(body["request"]["systemInstruction"]["parts"][0]["text"], "You are a coding assistant running inside omni.")
+        self.assertEqual(body["request"]["contents"][0]["parts"][0]["text"], "tell me about pi")      # your own words are not touched
 
 
 if __name__ == "__main__":

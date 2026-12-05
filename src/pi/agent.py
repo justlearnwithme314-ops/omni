@@ -1122,9 +1122,9 @@ class AgentSession:
                 self.sessions.append_message(partial)
                 return partial
             except ProviderError as e:
-                if e.status in (429, 401, 402, 403):
+                if e.status in (429, 401, 402, 403) and self.auth.key_source(model["provider"]) == "keyring":
                     self.auth.block_keyring_key(model["provider"], 3600 if e.status == 402 else 60, f"http_{e.status}")
-                if attempt < max_retries and (e.transient or e.status == 429) and not self.signal.aborted and not partial["content"]:
+                if attempt < max_retries and (e.transient or e.status == 429) and not getattr(e, "retried", False)                         and not self.signal.aborted and not partial["content"]:
                     attempt += 1
                     delay = min(float(retry.get("baseDelayMs", 2000)) * (2 ** (attempt - 1)) / 1000,
                                 float(retry.get("maxAgentDelayMs", 60000)) / 1000)
