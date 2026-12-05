@@ -439,6 +439,13 @@ class AgentSession:
         extra += [str(p) for p in getattr(self, "package_resources", {}).get("extensions", [])]
         extra += [str(p) for p in self.caps.collect("extension_paths")]  # e.g. OpenClaw plugin entries
         paths = res.discover_extensions(self.cwd, self.agent_dir, self.trusted, self.settings, extra, plugin_dir)
+        only = self._only_extensions()
+        if only:                                   # the profile names the few extensions it wants
+            paths = res.one_copy_per_package([p for p in paths if res.extension_name_matches(p, only)])
+            missing = [n for n in only if not any(res.extension_name_matches(p, [n]) for p in paths)]
+            if missing:
+                self.diagnostics.append(f"only_extensions: not found: {', '.join(missing)} (names are extension folder "
+                                        "or package names, e.g. pi-antigravity)")
         if not paths:
             return
         try:
@@ -1689,12 +1696,20 @@ class AgentSession:
         if self.mcp is not None:
             self.mcp.close()
 
+    def _only_extensions(self) -> List[str]:
+        """The profile's `only_extensions` allowlist (lower-cased), or [] when it loads extensions as usual."""
+        names = self.profile.get("only_extensions")
+        if isinstance(names, str):
+            names = [n for n in names.replace(",", " ").split() if n]
+        return [str(n).strip().lower() for n in names or [] if str(n).strip()] if isinstance(names, (list, tuple)) else []
+
     def _apply_profile_flags(self) -> None:
-        self.opts.no_extensions = self._no_extensions_flag or (self.profile.get("pi_extensions", True) is False)
+        only = self._only_extensions()
+        self.opts.no_extensions = self._no_extensions_flag or (self.profile.get("pi_extensions", True) is False and not only)
         self.opts.no_skills = self._no_skills_flag or (self.profile.get("skills", True) is False)
         self.opts.no_prompt_templates = self._no_prompt_templates_flag or (self.profile.get("prompt_templates", True) is False)
         self.opts.no_context_files = self._no_context_files_flag or (self.profile.get("context_files", True) is False)
-        if self.profile.get("omni_plugins_pi", True) is False:
+        if self.profile.get("omni_plugins_pi", True) is False and not only:
             self.opts.omni_plugin_dir = None
         elif self._omni_plugin_dir_initial is not None:
             self.opts.omni_plugin_dir = self._omni_plugin_dir_initial

@@ -6,6 +6,8 @@ A profile says which parts of the harness load, from the barebones `core` up to 
                        ["+memory", "-ask"] edits it
     pi_extensions      load Pi / Oh My Pi extensions through the Node host
     omni_plugins_pi    also load extensions from Omni's plugins/pi folder
+    only_extensions    ["pi-antigravity", ...]: load just these extensions (by folder or package name), even when
+                       pi_extensions / omni_plugins_pi are false - a minimal profile with one or two extensions
     omni_registry      {"enabled": bool, "sources": [mcp, hermes, openclaw, omni]} - Omni's plugin registry
     permission_gate    confirm destructive tool calls
     mcp                false = do not start MCP servers
