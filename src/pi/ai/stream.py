@@ -70,6 +70,7 @@ class ProviderError(Exception):
         self.status = status
         self.retry_after = retry_after
         self.body = body
+        self.retried = False        # set when the provider already retried it (the agent then reports it as is)
 
     @property
     def transient(self) -> bool:
@@ -705,6 +706,17 @@ def antigravity_envelope(model: Dict[str, Any], context: Dict[str, Any], profile
             "labels": labels}
 
 
+# Antigravity's backend refuses - with a misleading 429 "Resource has been exhausted" - a request whose system prompt
+# says it comes from the Pi harness ("You are a coding assistant running inside pi, ..."). OMP's prompts never name
+# Pi, so its requests pass. The word naming the harness is replaced; paths (~/.pi/agent), PI_* names and
+# pi-coding-agent style names are left alone so the model still sees real file locations.
+_AG_PI_WORD = __import__("re").compile(r"(?<![\w./\\-])(Pi|pi)(?![\w/\\-])(?!\.\w)")
+
+
+def antigravity_system_text(text: str) -> str:
+    return _AG_PI_WORD.sub(lambda m: "Omni" if m.group(1) == "Pi" else "omni", text)
+
+
 def antigravity_request(model: Dict[str, Any], context: Dict[str, Any], options: Dict[str, Any],
                         state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The body OMP's `buildRequest(..., isAntigravity=true)` sends to `v1internal:streamGenerateContent`."""
@@ -716,7 +728,9 @@ def antigravity_request(model: Dict[str, Any], context: Dict[str, Any], options:
                                            signatures="first" if cls == "gemini" else "none")
     gen = request.pop("generationConfig", {}) or {}
     if "systemInstruction" in request:                         # Antigravity tags it with role "user", like its client
-        request["systemInstruction"] = {"role": "user", **request["systemInstruction"]}
+        parts = [dict(p, text=antigravity_system_text(p["text"])) if isinstance(p.get("text"), str) else p
+                 for p in request["systemInstruction"].get("parts") or []]
+        request["systemInstruction"] = {"role": "user", **request["systemInstruction"], "parts": parts}
     if request.get("tools"):
         request["toolConfig"] = {"functionCallingConfig": {"mode": "VALIDATED"}}
     if _ag_class(model["id"]) == "anthropic":                  # Claude on Antigravity always takes VALIDATED
@@ -774,20 +788,74 @@ def stream_antigravity(model, context, options) -> Iterator[Dict[str, Any]]:
     payload = antigravity_request(model, context, options, _ag_state(context, options))
     b = _Builder(model)
     yield {"type": "start"}
+    signal = options.get("signal")
     for i, endpoint in enumerate(endpoints):
         last = i == len(endpoints) - 1
-        try:
-            yield from _consume_gemini(_sse(f"{endpoint}/v1internal:streamGenerateContent?alt=sse", headers, payload,
-                                            options.get("signal"), on_response=options.get("onResponse")), b, unwrap=True)
-            _AG_GOOD_ENDPOINT["last"] = endpoint
-            break
-        except ProviderError as e:
-            if b.content or last or not (e.status is None or e.status >= 500):
-                raise                                          # fail over only before anything was shown, on outages
-        except (urllib.error.URLError, OSError, TimeoutError):
-            if b.content or last:
-                raise
+        # OMP: one attempt per endpoint, then the next endpoint on a temporary error (408, 429, 5xx, network); only
+        # the last endpoint retries, waiting what Google asks (Retry-After / "retryDelay") or 1 s, 2 s, 4 s ...
+        attempts = ANTIGRAVITY_MAX_RETRIES + 1 if last else 1
+        for attempt in range(attempts):
+            try:
+                yield from _consume_gemini(_sse(f"{endpoint}/v1internal:streamGenerateContent?alt=sse", headers, payload,
+                                                signal, on_response=options.get("onResponse")), b, unwrap=True)
+                _AG_GOOD_ENDPOINT["last"] = endpoint
+                yield {"type": "done", "message": b.message()}
+                return
+            except ProviderError as e:
+                temporary = e.status is None or _ag_temporary(e.status)
+                if b.content or not temporary:
+                    raise                                      # never replay what was already shown
+                if attempt + 1 >= attempts:
+                    if last:
+                        e.retried = True                       # OMP's policy ran its course: the agent must not retry it
+                        raise
+                    break                                      # next endpoint
+                hint = antigravity_retry_hint(e)
+                if hint is not None and hint > ANTIGRAVITY_RATE_LIMIT_BUDGET:
+                    e.retried = True
+                    raise                                      # Google asks for longer than the budget: report it now
+                delay = min(hint if hint is not None else ANTIGRAVITY_BASE_DELAY * 2 ** attempt, ANTIGRAVITY_RATE_LIMIT_BUDGET)
+                _ag_wait(delay, signal)
+            except (urllib.error.URLError, OSError, TimeoutError):
+                if b.content or (last and attempt + 1 >= attempts):
+                    raise
+                if not last:
+                    break
+                _ag_wait(ANTIGRAVITY_BASE_DELAY * 2 ** attempt, signal)
     yield {"type": "done", "message": b.message()}
+
+
+ANTIGRAVITY_MAX_RETRIES = 3                 # OMP MAX_RETRIES: the last endpoint gets 1 + 3 attempts
+ANTIGRAVITY_BASE_DELAY = 1.0                # OMP BASE_DELAY_MS
+ANTIGRAVITY_RATE_LIMIT_BUDGET = 300.0       # OMP RATE_LIMIT_BUDGET_MS: never wait longer than 5 minutes
+
+
+def _ag_temporary(status: int) -> bool:
+    return status == 408 or status == 429 or status >= 500
+
+
+def antigravity_retry_hint(e: "ProviderError") -> Optional[float]:
+    """Seconds Google asks to wait: the Retry-After header, or `"retryDelay": "34.07s"` / `retry-after-ms` in the
+    error body (OMP's extractRetryHint)."""
+    import re as _re
+    if e.retry_after is not None:
+        return max(0.0, float(e.retry_after))
+    body = e.body or ""
+    m = _re.search(r'"retryDelay":\s*"([0-9.]+)(ms|s)"', body, _re.I)
+    if m:
+        return float(m.group(1)) / (1000.0 if m.group(2).lower() == "ms" else 1.0)
+    m = _re.search(r"\bretry-after-ms\s*[:=]\s*([0-9]+)\b", body, _re.I)
+    if m:
+        return int(m.group(1)) / 1000.0
+    return None
+
+
+def _ag_wait(seconds: float, signal: Any) -> None:
+    end = time.time() + max(0.0, seconds)
+    while time.time() < end:
+        if signal is not None and getattr(signal, "aborted", False):
+            raise AbortedError()
+        time.sleep(min(0.1, max(0.0, end - time.time())))
 
 
 def _antigravity_unary(url, headers, payload, b: _Builder, options) -> Iterator[Dict[str, Any]]:

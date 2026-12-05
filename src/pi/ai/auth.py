@@ -140,6 +140,23 @@ class AuthStorage:
         except Exception:
             return None
 
+    def key_source(self, provider: str) -> str:
+        """Where get_api_key takes this provider's key from: runtime, auth.json, config, keyring, env or none."""
+        if provider in self.runtime:
+            return "runtime"
+        entry = self._load().get(provider)
+        if isinstance(entry, str) or (isinstance(entry, dict) and (entry.get("type") == "oauth" or entry.get("key"))):
+            return "auth.json"
+        if self.registry is not None and self.registry.provider_info(provider).get("apiKey"):
+            return "config"
+        kr = self._omni_keyring()
+        try:
+            if kr is not None and kr.get_active_unblocked_keys(provider):
+                return "keyring"
+        except Exception:
+            pass
+        return "env" if any(os.environ.get(e) for e in PROVIDERS.get(provider, {}).get("env", [])) else "none"
+
     def block_keyring_key(self, provider: str, seconds: float, reason: str) -> None:
         kr = self._omni_keyring()
         if kr is None:
