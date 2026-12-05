@@ -465,6 +465,53 @@ def discover_extension_dir(d: Path) -> List[Path]:
     return out
 
 
+def extension_name_matches(path: Path, names: List[str]) -> bool:
+    """Whether an extension entry belongs to one of `names`: a folder on its path (`plugins/pi/pi-antigravity/src/
+    index.ts`), its file name without extension, or the `name` in the nearest package.json (`@scope/pkg` or `pkg`)."""
+    wanted = {n.lower() for n in names}
+    p = Path(path)
+    if any(part.lower() in wanted for part in p.parts) or p.stem.lower() in wanted:
+        return True
+    for d in [p.parent, *p.parent.parents][:4]:
+        pkg = d / "package.json"
+        if pkg.is_file():
+            try:
+                name = str(json.loads(pkg.read_text(encoding="utf-8")).get("name") or "").lower()
+            except (OSError, ValueError):
+                name = ""
+            if name and (name in wanted or name.rsplit("/", 1)[-1] in wanted):
+                return True
+            break
+    return False
+
+
+def _package_root(path: Path) -> Tuple[Optional[Path], str]:
+    for d in [Path(path).parent, *Path(path).parent.parents][:4]:
+        pkg = d / "package.json"
+        if pkg.is_file():
+            try:
+                return d, str(json.loads(pkg.read_text(encoding="utf-8")).get("name") or d.name).lower()
+            except (OSError, ValueError):
+                return d, d.name.lower()
+    return None, ""
+
+
+def one_copy_per_package(paths: List[Path]) -> List[Path]:
+    """When the same package is installed twice (e.g. bundled in plugins/pi and installed under the agent folder), keep
+    the entries of the copy found last - the one whose registrations would have won anyway - instead of loading both."""
+    last_root: Dict[str, Path] = {}
+    for p in paths:
+        root, name = _package_root(p)
+        if root is not None and name:
+            last_root[name] = root
+    out = []
+    for p in paths:
+        root, name = _package_root(p)
+        if root is None or not name or last_root.get(name) == root:
+            out.append(p)
+    return out
+
+
 def discover_extensions(cwd: str, agent: Path, trusted: bool, settings: Settings, extra: List[str],
                         omni_plugin_dir: Optional[Path]) -> List[Path]:
     paths: List[Path] = []
