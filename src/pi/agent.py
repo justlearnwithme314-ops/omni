@@ -1756,6 +1756,8 @@ class AgentSession:
         except Exception:
             pass
         self.ext = NullHost()
+        # the old profile's extension warnings no longer apply; the new host reports its own
+        self.diagnostics = [d for d in self.diagnostics if not str(d).startswith(("extension ", "extensions disabled"))]
         self.settings.reload()
         self.registry.extension_providers.clear()
         self.registry.reload()

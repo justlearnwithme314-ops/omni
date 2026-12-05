@@ -166,7 +166,7 @@ class InteractiveApp:
         threading.Thread(target=s.finish_start, name="omni-startup", daemon=True).start()
         self.reset_transcript()
         self.term.enter(alt_screen=not self.regular, mouse=not self.regular)
-        self.term.set_title(self.title or f"omni · {s.profile.get('name', 'pi')} — {os.path.basename(s.cwd)}")
+        self.term.set_title(self.title or self.default_title())
         for m in self.initial_messages:
             self.submit(m)
         try:
@@ -560,9 +560,36 @@ class InteractiveApp:
             bb.output, bb.exit_code, bb.running = m.get("output", ""), m.get("exitCode"), False
             self.blocks.append(bb)
 
+    def default_title(self) -> str:
+        s = self.session
+        return f"omni · {s.profile.get('name', 'omni')} — {os.path.basename(s.cwd)}"
+
+    def clear_extension_ui(self) -> None:
+        """Forget everything extensions drew - status items, widgets, custom panels, a replaced editor, the window
+        title, working messages - so a profile switch (or /reload) does not keep the old profile's extensions on
+        screen. The new profile's extensions set theirs again as they start."""
+        for d in list(self.customs.values()):
+            if d in self.dialogs:
+                self.dialogs.remove(d)
+        self.customs.clear()
+        self.statuses = {k: v for k, v in self.statuses.items() if k == "voice"}     # Omni's own status item stays
+        self.widgets.clear()
+        self.ext_editor_lines = None
+        self.working_message = None
+        self.working_visible = True
+        self.title = None
+        try:
+            self.term.set_title(self.default_title())
+        except Exception:
+            pass
+        self.dirty = True
+
     def on_agent_event(self, ev: Dict[str, Any]) -> None:
         t = ev.get("type")
         s = self.session
+        if t == "session_shutdown" and ev.get("reason") == "reload":
+            self.clear_extension_ui()
+            return
         if t == "agent_start":
             self.working = True
         elif t == "agent_settled":
