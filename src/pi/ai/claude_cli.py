@@ -17,8 +17,15 @@ sent to it, and Omni shows Claude Code's answer, with the tools it used shown as
       "allowedTools": ["Read", "Bash(git log *)"],   # passed as --allowedTools, one rule each
       "disallowedTools": ["Bash(rm *)"],             # passed as --disallowedTools
       "appendSystemPrompt": "",          # passed as --append-system-prompt
+      "minimal": false,                  # true: no skills, slash commands, MCP, hooks, CLAUDE.md or auto memory
+      "tools": "Bash,Read,Edit,Write,Glob,Grep",   # built-in tools (--tools); "" = none; minimal's default shown
+      "settings": {},                    # extra Claude Code settings, passed as --settings
+      "systemPrompt": "",                # replaces Claude Code's system prompt entirely (--system-prompt)
+      "env": {},                         # extra environment variables for claude
       "extraArgs": []
     }
+
+`/claude-minimal on|off` switches minimal mode and saves it.
 
 With "default", Claude Code refuses tool uses that would need your approval, because nobody can answer its prompt
 in this mode. Allow what you trust with `permissionMode` or `allowedTools`; nothing is allowed by default.
@@ -50,6 +57,11 @@ PERMISSION_HELP = {
     "dontAsk": "reads plus the tools you pre-approved in allowedTools; everything else refused",
     "bypassPermissions": "everything, without checks - only for an isolated container or VM",
 }
+# "minimal": true - Claude Code without its extras, while keeping your normal sign-in (its own --bare mode needs an
+# API key): no skills or slash commands, no MCP servers, no hooks or custom status line, no CLAUDE.md or auto memory,
+# and only the built-in tools needed for coding (change them with "tools").
+MINIMAL_TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
+MINIMAL_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 # Omni's thinking levels -> Claude Code's --effort (low | medium | high | xhigh | max; which apply depends on the model)
 EFFORT = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
 
@@ -95,9 +107,30 @@ def build_args(model: str, settings: Dict[str, Any], session_id: Optional[str], 
         args += ["--append-system-prompt", str(settings["appendSystemPrompt"])]
     if isinstance(settings.get("extraArgs"), list):
         args += [str(a) for a in settings["extraArgs"]]
+    minimal = bool(settings.get("minimal"))
+    tools = settings.get("tools", MINIMAL_TOOLS if minimal else None)
+    if tools is not None:                              # "" turns every built-in tool off
+        args += ["--tools", ",".join(str(t) for t in tools) if isinstance(tools, list) else str(tools)]
+    extra_settings = dict(settings.get("settings") or {}) if isinstance(settings.get("settings"), dict) else {}
+    if minimal:
+        args += ["--disable-slash-commands", "--strict-mcp-config"]
+        extra_settings.setdefault("disableAllHooks", True)
+    if extra_settings:
+        args += ["--settings", json.dumps(extra_settings)]
+    if settings.get("systemPrompt"):                   # replaces Claude Code's whole prompt, tool guidance included
+        args += ["--system-prompt", str(settings["systemPrompt"])]
     if session_id:
         args += ["--resume", session_id]
     return args
+
+
+def build_env(settings: Dict[str, Any], base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    if settings.get("minimal"):
+        env.update(MINIMAL_ENV)
+    if isinstance(settings.get("env"), dict):
+        env.update({str(k): str(v) for k, v in settings["env"].items()})
+    return env
 
 
 def _text(content: Any) -> str:
@@ -153,7 +186,8 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     prompt = turn_prompt(context, resuming=bool(session_id))
     kwargs: Dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     try:
-        proc = _popen(cmd + args, cwd=options.get("cwd") or os.getcwd(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        proc = _popen(cmd + args, cwd=options.get("cwd") or os.getcwd(), env=build_env(settings),
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **kwargs)
     except OSError as e:
         raise ProviderError(f"could not start claude: {e}", status=400) from None

@@ -62,6 +62,8 @@ OMNI_EXTRAS: List[Tuple[str, str, Optional[str]]] = [
     ("context", "What fills the context window: system prompt, tools, modules, conversation", None),
     ("claude-permissions", "Choose what Claude Code (the claude-cli models) may do on its own, saved to settings.json",
      "[default|acceptEdits|plan|auto|dontAsk|bypassPermissions]"),
+    ("claude-minimal", "Run Claude Code (claude-cli models) without skills, slash commands, MCP, hooks, CLAUDE.md or memory",
+     "[on|off]"),
     ("tools", "List the tools the model can use right now", None),
     ("retry", "Send your last message again", None),
     ("btw", "Ask a side question about this conversation without adding it to the history", "<question>"),
@@ -728,6 +730,28 @@ class Commands:
         self.port.apply_theme(name)
 
     # ---------------------------------------------------------------------------------------- Oh My Pi extras
+    def cmd_claude_minimal(self, args: str) -> None:
+        from .ai.claude_cli import MINIMAL_TOOLS
+        s = self.s
+        cfg = s.settings.get("claudeCli") or {}
+        current = bool(cfg.get("minimal"))
+        arg = args.strip().lower()
+        if arg in ("", "status"):
+            on = current
+            self.port.notify(f"Claude Code minimal mode is {'on' if on else 'off'}."
+                             + (f" Tools: {cfg.get('tools', MINIMAL_TOOLS) or '(none)'}." if on else "")
+                             + " /claude-minimal on|off to change it.", "info")
+            return
+        if arg not in ("on", "off", "true", "false"):
+            self.port.notify("Usage: /claude-minimal on|off", "error")
+            return
+        on = arg in ("on", "true")
+        s.settings.set_global("claudeCli.minimal", on)
+        self.port.notify(("Claude Code minimal mode on: no skills, slash commands, MCP servers, hooks, CLAUDE.md or auto "
+                          f"memory; tools {cfg.get('tools', MINIMAL_TOOLS) or '(none)'}." if on else
+                          "Claude Code minimal mode off: it loads its usual skills, MCP servers, hooks and memory again.")
+                         + " Applies from the next message.", "success")
+
     def cmd_claude_permissions(self, args: str) -> None:
         from .ai.claude_cli import PERMISSION_HELP, PERMISSION_MODES
         s = self.s
