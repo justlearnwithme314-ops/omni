@@ -14,27 +14,44 @@ from test_capabilities import CapCase  # noqa: E402
 from src.pi.ai import claude_cli  # noqa: E402
 
 FAKE = r'''
-import json, sys, pathlib
+import json, os, sys, pathlib
 log = pathlib.Path(__file__).with_name("calls.jsonl")
-prompt = sys.stdin.read()
 args = sys.argv[1:]
-with log.open("a", encoding="utf-8") as f:
-    import os
-    env = {k: os.environ.get(k) for k in ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "MY_FLAG")}
-    f.write(json.dumps({"args": args, "prompt": prompt, "env": env}) + "\n")
-if "FAIL-LOGIN" in prompt:
-    sys.stderr.write("Invalid API key - please run /login\n"); sys.exit(1)
 sid = args[args.index("--resume") + 1] if "--resume" in args else "sess-123"
+partial = "--include-partial-messages" in args
 def out(o): print(json.dumps(o), flush=True)
-out({"type": "system", "subtype": "init", "session_id": sid, "tools": ["Read", "Bash"]})
-if "ERROR-RESULT" in prompt:
-    out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "tool denied", "session_id": sid}); sys.exit(0)
-out({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "Let me look."},
-     {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.txt"}}]}})
-out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "hello"}]}})
-out({"type": "assistant", "message": {"content": [{"type": "text", "text": "The file says hello."}]}})
-out({"type": "result", "subtype": "success", "is_error": False, "result": "The file says hello.", "session_id": sid,
-     "usage": {"input_tokens": 12, "output_tokens": 7, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 0}})
+def turn(prompt):
+    with log.open("a", encoding="utf-8") as f:
+        env = {k: os.environ.get(k) for k in ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "MY_FLAG")}
+        settings = args[args.index("--settings") + 1] if "--settings" in args else None
+        if settings and os.path.isfile(settings):
+            settings = "FILE:" + pathlib.Path(settings).read_text(encoding="utf-8")
+        f.write(json.dumps({"args": args, "prompt": prompt, "env": env, "pid": os.getpid(), "settings": settings}) + "\n")
+    if "FAIL-LOGIN" in prompt:
+        sys.stderr.write("Invalid API key - please run /login\n"); sys.stderr.flush(); sys.exit(1)
+    out({"type": "system", "subtype": "init", "session_id": sid, "tools": ["Read", "Bash"]})
+    if "SLOW" in prompt:
+        import time; time.sleep(60)
+    if "ERROR-RESULT" in prompt:
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "tool denied", "session_id": sid}); return
+    out({"type": "assistant", "message": {"id": "m1", "content": [{"type": "thinking", "thinking": "Let me look."},
+         {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.txt"}}]}})
+    out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "hello"}]}})
+    if partial:
+        out({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m2"}}})
+        for piece in ("The file ", "says hello."):
+            out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": piece}}})
+    out({"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "The file says hello."}]}})
+    if partial:
+        out({"type": "stream_event", "event": {"type": "message_stop"}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "The file says hello.", "session_id": sid,
+         "usage": {"input_tokens": 12, "output_tokens": 7, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 0}})
+if "--input-format" in args:           # kept open: one JSON message per line until stdin closes
+    for line in sys.stdin:
+        if line.strip():
+            turn(json.loads(line)["message"]["content"])
+else:
+    turn(sys.stdin.read())
 '''
 
 
@@ -85,23 +102,97 @@ class TestClaudeCli(Round):
         self.assertNotIn("--dangerously-skip-permissions", call["args"])
         self.assertNotIn("--resume", call["args"])
 
-    def test_later_turns_resume_the_same_claude_session(self):
+    def test_later_turns_go_to_the_same_open_claude(self):
         s = self.session_with()
         s.prompt("first")
         s.prompt("second")
-        second = self.calls()[1]
-        self.assertEqual(second["args"][second["args"].index("--resume") + 1], "sess-123")
+        first, second = self.calls()
+        self.assertEqual(first["pid"], second["pid"])                                    # one program, no restart
+        self.assertIn("--input-format", first["args"])
+        self.assertIn("--include-partial-messages", first["args"])
+        self.assertNotIn("--resume", first["args"])
         self.assertEqual(second["prompt"], "second")                                     # only the new message
+        self.assertEqual([b["text"] for b in self.assistant(s)["content"] if b["type"] == "text"],
+                         ["The file says hello."])                                       # pieces, not doubled
+
+    def test_after_a_restart_the_claude_session_is_resumed(self):
+        s = self.session_with()
+        s.prompt("first question")
+        saved = json.loads((Path(s.agent_dir) / claude_cli.STORE_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(saved[s.sessions.session_id]["claude"], "sess-123")
+        claude_cli.forget_sessions()                                                     # as after restarting Omni
+        s.prompt("follow up")
+        first, second = self.calls()
+        self.assertNotEqual(first["pid"], second["pid"])
+        self.assertEqual(second["args"][second["args"].index("--resume") + 1], "sess-123")
+        self.assertEqual(second["prompt"], "follow up")                                  # no transcript needed
 
     def test_a_new_claude_session_mid_conversation_gets_the_transcript(self):
         s = self.session_with()
         s.prompt("first question")
-        claude_cli.forget_sessions()                                                     # as after restarting Omni
+        claude_cli.forget_sessions()
+        (Path(s.agent_dir) / claude_cli.STORE_FILE).unlink()                             # nothing saved to resume
         s.prompt("follow up")
         p = self.calls()[1]["prompt"]
         self.assertIn("User: first question", p)
         self.assertIn("Assistant: The file says hello.", p)
         self.assertTrue(p.endswith("Now: follow up"))
+
+    def test_conversations_that_start_alike_stay_apart(self):
+        a, b = self.session_with(), self.session_with()
+        a.prompt("hi")
+        b.prompt("hi")
+        first, second = self.calls()
+        self.assertNotEqual(first["pid"], second["pid"])
+        self.assertNotIn("--resume", second["args"])
+
+    def test_changed_settings_restart_claude_on_the_same_session(self):
+        s = self.session_with()
+        s.prompt("first")
+        s.set_thinking_level("high")
+        s.prompt("second")
+        first, second = self.calls()
+        self.assertNotEqual(first["pid"], second["pid"])
+        self.assertEqual(second["args"][second["args"].index("--resume") + 1], "sess-123")
+        self.assertEqual(second["prompt"], "second")
+
+    def test_idle_programs_are_closed(self):
+        s = self.session_with(idleMinutes=0)
+        s.prompt("first")
+        s.prompt("second")
+        first, second = self.calls()
+        self.assertNotEqual(first["pid"], second["pid"])
+        self.assertIn("--resume", second["args"])
+
+    def test_stopping_a_turn_closes_claude_and_the_next_one_resumes(self):
+        from src.pi.ai.stream import AbortedError
+        work = Path(tempfile.mkdtemp(prefix="omni-claude-stop-"))
+        sig = type("Signal", (), {"aborted": False})()
+        opts = {"claudeCli": {"path": str(self.exe)}, "cwd": str(work), "agentDir": str(work), "sessionKey": "conv-1"}
+        model = {"id": "haiku", "api": "claude-cli", "provider": "claude-cli"}
+        list(claude_cli.stream_claude_cli(model, {"messages": [{"role": "user", "content": "first"}]}, opts))
+        events = claude_cli.stream_claude_cli(model, {"messages": [{"role": "user", "content": "first"},
+                                                                    {"role": "user", "content": "SLOW"}]}, {**opts, "signal": sig})
+        self.assertEqual(next(events)["type"], "start")
+        sig.aborted = True
+        with self.assertRaises(AbortedError):
+            list(events)
+        self.assertEqual(claude_cli._LIVE, {})
+        list(claude_cli.stream_claude_cli(model, {"messages": [{"role": "user", "content": "again"}]}, opts))
+        last = self.calls()[-1]
+        self.assertEqual(last["args"][last["args"].index("--resume") + 1], "sess-123")
+
+    def test_one_program_per_message_when_not_persistent(self):
+        s = self.session_with(persistent=False, partialMessages=False)
+        s.prompt("first")
+        s.prompt("second")
+        first, second = self.calls()
+        for flag in ("--input-format", "--include-partial-messages"):
+            self.assertNotIn(flag, first["args"])
+        self.assertEqual(second["args"][second["args"].index("--resume") + 1], "sess-123")
+        self.assertEqual(second["prompt"], "second")
+        self.assertEqual(self.assistant(s)["stopReason"], "stop")
+        self.assertEqual(claude_cli._LIVE, {})
 
     def test_settings_become_claude_code_flags(self):
         s = self.session_with(permissionMode="acceptEdits", allowedTools=["Read", "Bash(git log *)"],
@@ -205,6 +296,9 @@ class TestClaudeCli(Round):
             self.skipTest("Windows only")
         cmd = claude_cli.find_claude(str(self.exe))
         self.assertEqual(cmd[1:], ["/c", str(self.exe)])
+        s = self.session_with(minimal=True)
+        s.prompt("hi")
+        self.assertEqual(json.loads(self.calls()[0]["settings"].removeprefix("FILE:")), {"disableAllHooks": True})
 
 
 

@@ -5,7 +5,15 @@
 Each turn runs the unmodified `claude` program in the session's folder - `claude -p --output-format stream-json
 --verbose --model <model>` with your message on standard input - exactly as you would from a terminal or a script,
 signed in the way you signed in to Claude Code yourself. Omni never reads, stores or forwards Claude Code's
-credentials. Later turns continue the same Claude Code conversation (`--resume <session id>`).
+credentials.
+
+One `claude` program stays open for the whole Omni conversation (`--input-format stream-json`): each message is
+written to it, so there is no start-up or reload per turn, and its answer streams in as it is written
+(`--include-partial-messages`). Which Claude Code session belongs to which Omni conversation is saved in
+`claude-cli-sessions.json` in the agent folder, so after Omni restarts the next message continues the same Claude
+Code session (`--resume <session id>`) with all its context, tool results included. A program is started again
+(resuming the session) when the model, thinking level or claudeCli settings change, after a stop (esc), or after
+`idleMinutes` without a message.
 
 Claude Code works with its own tools and its own permission rules: Omni's tools, system prompt and modules are not
 sent to it, and Omni shows Claude Code's answer, with the tools it used shown as thinking lines. Settings
@@ -22,7 +30,10 @@ sent to it, and Omni shows Claude Code's answer, with the tools it used shown as
       "settings": {},                    # extra Claude Code settings, passed as --settings
       "systemPrompt": "",                # replaces Claude Code's system prompt entirely (--system-prompt)
       "env": {},                         # extra environment variables for claude
-      "extraArgs": []
+      "extraArgs": [],
+      "persistent": true,                # false: a new claude program per message (the older way)
+      "partialMessages": true,           # false: show each message only when it is complete
+      "idleMinutes": 30                  # close a kept-open claude after this long without a message
     }
 
 `/claude-minimal on|off` switches minimal mode and saves it.
@@ -39,11 +50,17 @@ limits. Signing Claude Code in with a Console API key avoids the question.
 """
 from __future__ import annotations
 
+import atexit
+import collections
 import json
 import os
+import secrets
 import shutil
 import subprocess
+import tempfile
 import threading
+import time
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 _SESSIONS: Dict[str, str] = {}          # Omni conversation -> Claude Code session id
@@ -207,7 +224,8 @@ def _text(content: Any) -> str:
 
 
 def conversation_key(context: Dict[str, Any]) -> str:
-    """Which Omni conversation this is: its first user message (the same text every turn of one conversation)."""
+    """Fallback when Omni gives no session id: a hash of the first user message. Two conversations that start with
+    the same words share it, so Omni passes its own session id (options["sessionKey"]) instead."""
     import hashlib
     first = next((m for m in context.get("messages") or [] if m.get("role") == "user"), None)
     return hashlib.sha256(_text(first.get("content") if first else "").encode("utf-8")).hexdigest()[:24]
@@ -235,6 +253,180 @@ def _tool_line(block: Dict[str, Any]) -> str:
     return f"▸ {block.get('name', 'tool')}" + (f": {hint[:120]}" if hint else "") + "\n"
 
 
+# ------------------------------------------------------------------------------- remembering Claude Code sessions
+# Omni conversation -> Claude Code session, saved in the agent folder so `--resume` still works after Omni restarts.
+STORE_FILE = "claude-cli-sessions.json"
+STORE_LIMIT = 500
+
+
+def _store_path(agent_dir: Optional[str]) -> Optional[Path]:
+    return Path(agent_dir) / STORE_FILE if agent_dir else None
+
+
+def _load_store(path: Optional[Path]) -> Dict[str, Any]:
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _same_dir(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def remember_session(agent_dir: Optional[str], key: str, claude_id: str, cwd: str) -> None:
+    with _LOCK:
+        _SESSIONS[key] = claude_id
+        path = _store_path(agent_dir)
+        if path is None:
+            return
+        data = _load_store(path)
+        old = data.get(key) if isinstance(data.get(key), dict) else {}
+        if old.get("claude") == claude_id and _same_dir(str(old.get("cwd") or ""), cwd):
+            return
+        data[key] = {"claude": claude_id, "cwd": os.path.abspath(cwd), "updated": int(time.time())}
+        if len(data) > STORE_LIMIT:                    # keep the most recently used
+            newest = sorted(data.items(), key=lambda kv: (kv[1] or {}).get("updated", 0) if isinstance(kv[1], dict) else 0)
+            data = dict(newest[-STORE_LIMIT:])
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass                                       # still remembered in memory for this run
+
+
+def recall_session(agent_dir: Optional[str], key: str, cwd: str) -> Optional[str]:
+    """The Claude Code session for this Omni conversation, if it was made in the same folder (Claude Code keeps
+    sessions per folder, so one from elsewhere cannot be resumed here)."""
+    with _LOCK:
+        if key in _SESSIONS:
+            return _SESSIONS[key]
+        rec = _load_store(_store_path(agent_dir)).get(key)
+    if isinstance(rec, dict) and rec.get("claude") and _same_dir(str(rec.get("cwd") or cwd), cwd):
+        return str(rec["claude"])
+    return None
+
+
+# ------------------------------------------------------------------------------- running claude
+IDLE_SECONDS = 30 * 60          # a kept-open claude with no new message for this long is closed
+MAX_LIVE = 4                    # at most this many kept-open claude programs (least recently used closes first)
+
+
+def _kill(proc: Any) -> None:
+    try:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":                            # the whole tree: cmd shim -> node / claude.exe
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=10)
+        else:
+            proc.kill()
+    except Exception:
+        pass
+
+
+def _json_args_to_files(args: List[str], files: List[str]) -> List[str]:
+    """For a Windows .cmd shim: cmd.exe re-parses the command line and can break JSON values (quotes, &, |, ^), so
+    --mcp-config and --settings get a temporary file instead (Claude Code accepts either)."""
+    out = list(args)
+    for i in range(len(out) - 1):
+        if out[i] in ("--mcp-config", "--settings") and out[i + 1].lstrip().startswith("{"):
+            fd, path = tempfile.mkstemp(prefix="omni-claude-", suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(out[i + 1])
+            files.append(path)
+            out[i + 1] = path
+    return out
+
+
+class _Live:
+    """One running claude program: either kept open for a whole conversation (stream-json input) or for one turn."""
+
+    def __init__(self, proc: Any, sig: Any, token: Optional[str], files: List[str]):
+        self.proc, self.sig, self.token, self.files = proc, sig, token, files
+        self.used = time.time()
+        self.busy = threading.Lock()
+        self.closed = False
+        self._stderr: "collections.deque[str]" = collections.deque(maxlen=200)
+        self._reader = threading.Thread(target=self._drain, daemon=True, name="omni-claude-cli-stderr")
+        self._reader.start()
+
+    def _drain(self) -> None:
+        try:
+            for line in self.proc.stderr or ():
+                self._stderr.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def stderr_text(self) -> str:
+        self._reader.join(2)
+        return "".join(self._stderr)
+
+    def alive(self) -> bool:
+        return not self.closed and self.proc.poll() is None
+
+    def close(self, graceful: bool = True) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if graceful and self.proc.poll() is None:
+            try:                                       # end of input: claude finishes and exits by itself
+                if self.proc.stdin and not self.proc.stdin.closed:
+                    self.proc.stdin.close()
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+        _kill(self.proc)
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            pass
+        self._reader.join(2)
+        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except Exception:
+                pass
+        if self.token and _approval_server is not None:
+            _approval_server.approvers.pop(self.token, None)
+        for f in self.files:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+
+_LIVE: Dict[str, _Live] = {}                    # Omni conversation -> its kept-open claude
+
+
+def _sweep(idle_seconds: float) -> List[_Live]:
+    """(under _LOCK) Take out idle, dead and surplus programs; the caller closes them outside the lock."""
+    now, out = time.time(), []
+    for k, lv in list(_LIVE.items()):
+        if not lv.busy.locked() and (not lv.alive() or now - lv.used > idle_seconds):
+            out.append(_LIVE.pop(k))
+    idle = sorted((lv.used, k) for k, lv in _LIVE.items() if not lv.busy.locked())
+    while len(_LIVE) >= MAX_LIVE and idle:
+        out.append(_LIVE.pop(idle.pop(0)[1]))
+    return out
+
+
+def close_all() -> None:
+    with _LOCK:
+        lives = list(_LIVE.values())
+        _LIVE.clear()
+    for lv in lives:
+        lv.close()
+
+
+atexit.register(close_all)
+
+
 def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subprocess.Popen) -> Iterator[Dict[str, Any]]:
     from .stream import AbortedError, ProviderError, _Builder
     b = (_builder_cls or _Builder)(model)
@@ -243,58 +435,104 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     if cmd is None:
         raise ProviderError("The claude program was not found. Install Claude Code (npm i -g @anthropic-ai/claude-code), "
                             "sign in once by running `claude`, or set claudeCli.path in settings.", status=400)
-    key = conversation_key(context)
-    with _LOCK:
-        session_id = _SESSIONS.get(key)
+    cwd = os.path.abspath(options.get("cwd") or os.getcwd())
+    agent_dir = options.get("agentDir")
+    key = str(options.get("sessionKey") or "") or conversation_key(context)
+    persistent = settings.get("persistent", True) is not False
     try:
-        args = build_args(str(model.get("cliModel") or model.get("id") or ""), settings, session_id, options.get("reasoning"))
+        base = build_args(str(model.get("cliModel") or model.get("id") or ""), settings, None, options.get("reasoning"))
     except ClaudeCliError as e:
         raise ProviderError(str(e), status=400) from None
+    if settings.get("partialMessages", True) is not False:
+        base += ["--include-partial-messages"]          # text as it is written, not a whole message at a time
     approver = options.get("claudeApprover")
-    token = None
-    if callable(approver) and settings.get("askPermission", True) is not False:
-        import secrets
-        token = secrets.token_urlsafe(24)
-        args += approval_args(token)
-        _approval_server.approvers[token] = approver           # type: ignore[union-attr]
-    prompt = turn_prompt(context, resuming=bool(session_id))
-    kwargs: Dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    ask = callable(approver) and settings.get("askPermission", True) is not False
+    env = build_env(settings)
+    # anything that changes how claude was started means a fresh program (resuming the same Claude Code session)
+    sig = (tuple(cmd), tuple(base), cwd, ask, json.dumps(settings.get("env") or {}, sort_keys=True, default=str))
     try:
-        proc = _popen(cmd + args, cwd=options.get("cwd") or os.getcwd(), env=build_env(settings),
-                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                      stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **kwargs)
-    except OSError as e:
-        raise ProviderError(f"could not start claude: {e}", status=400) from None
+        idle_seconds = float(settings.get("idleMinutes", IDLE_SECONDS / 60)) * 60
+    except (TypeError, ValueError):
+        idle_seconds = IDLE_SECONDS
+
+    live: Optional[_Live] = None
+    stale: List[_Live] = []
+    if persistent:
+        with _LOCK:
+            stale = _sweep(idle_seconds)
+            cur = _LIVE.get(key)
+            if cur is not None and (cur.sig != sig or not cur.alive()) and not cur.busy.locked():
+                stale.append(_LIVE.pop(key))
+            elif cur is not None:
+                live = cur
+        for lv in stale:
+            lv.close()
+        if live is not None and not live.busy.acquire(blocking=False):
+            raise ProviderError("Claude Code is still answering the previous message in this conversation.", status=409)
+    reused = live is not None
+    session_id = None if reused else recall_session(agent_dir, key, cwd)
+    if live is None:
+        args = list(base)
+        if persistent:
+            args += ["--input-format", "stream-json"]
+        if session_id:
+            args += ["--resume", session_id]
+        token = None
+        if ask:
+            token = secrets.token_urlsafe(24)
+            args += approval_args(token)
+            _approval_server.approvers[token] = approver           # type: ignore[union-attr]
+        files: List[str] = []
+        full = cmd + (_json_args_to_files(args, files) if len(cmd) > 1 else args)
+        kwargs: Dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        try:
+            proc = _popen(full, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **kwargs)
+        except OSError as e:
+            if token and _approval_server is not None:
+                _approval_server.approvers.pop(token, None)
+            for f in files:
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+            raise ProviderError(f"could not start claude: {e}", status=400) from None
+        live = _Live(proc, sig, token, files)
+        live.busy.acquire()
+        if persistent:
+            with _LOCK:
+                _LIVE[key] = live
+    elif live.token and _approval_server is not None:
+        _approval_server.approvers[live.token] = approver           # the window that asks you now
+    proc = live.proc
+    prompt = turn_prompt(context, resuming=reused or bool(session_id))
+
     signal = options.get("signal")
     stop_watch = threading.Event()
-
-    def kill() -> None:
-        try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=10)
-            else:
-                proc.kill()
-        except Exception:
-            pass
-
     if signal is not None:
         def watch() -> None:
             while not stop_watch.wait(0.2):
                 if getattr(signal, "aborted", False):
-                    kill()
+                    _kill(live.proc)                        # type: ignore[union-attr]  # cleanup happens below
                     return
         threading.Thread(target=watch, daemon=True, name="omni-claude-cli-abort").start()
-    stderr_box: List[str] = []
-    threading.Thread(target=lambda: stderr_box.append(proc.stderr.read() if proc.stderr else ""), daemon=True).start()
+
     yield {"type": "start"}
     error: Optional[str] = None
+    finished = False
     try:
         try:
-            proc.stdin.write(prompt)
-            proc.stdin.close()
-        except OSError:
-            pass
+            if persistent:
+                proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}) + "\n")
+                proc.stdin.flush()
+            else:
+                proc.stdin.write(prompt)
+                proc.stdin.close()
+        except (OSError, ValueError):
+            pass                                        # claude already exited; reported below
         got_text = False
+        streamed: set = set()                           # messages whose text/thinking already came in pieces
+        current: Optional[str] = None
         for line in proc.stdout:
             line = line.strip()
             if not line.startswith("{"):
@@ -305,21 +543,36 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 continue
             t = ev.get("type")
             if t == "system" and ev.get("session_id"):
-                with _LOCK:
-                    _SESSIONS[key] = str(ev["session_id"])
+                remember_session(agent_dir, key, str(ev["session_id"]), cwd)
+            elif t == "stream_event":
+                if ev.get("parent_tool_use_id"):        # a subagent's pieces: its whole messages are shown instead
+                    continue
+                e = ev.get("event") or {}
+                if e.get("type") == "message_start":
+                    current = (e.get("message") or {}).get("id")
+                elif e.get("type") == "content_block_delta":
+                    d = e.get("delta") or {}
+                    if d.get("type") == "text_delta" and d.get("text"):
+                        streamed.add(current)
+                        got_text = True
+                        yield b.text(d["text"])
+                    elif d.get("type") == "thinking_delta" and d.get("thinking"):
+                        streamed.add(current)
+                        yield b.thinking(d["thinking"], None)
             elif t == "assistant":
-                for block in (ev.get("message") or {}).get("content") or []:
-                    if block.get("type") == "text" and block.get("text"):
+                msg = ev.get("message") or {}
+                pieces = msg.get("id") in streamed
+                for block in msg.get("content") or []:
+                    if block.get("type") == "text" and block.get("text") and not pieces:
                         got_text = True
                         yield b.text(block["text"])
-                    elif block.get("type") == "thinking" and block.get("thinking"):
+                    elif block.get("type") == "thinking" and block.get("thinking") and not pieces:
                         yield b.thinking(block["thinking"], None)
                     elif block.get("type") == "tool_use":
                         yield b.thinking(_tool_line(block), None)
             elif t == "result":
                 if ev.get("session_id"):
-                    with _LOCK:
-                        _SESSIONS[key] = str(ev["session_id"])
+                    remember_session(agent_dir, key, str(ev["session_id"]), cwd)
                 usage = ev.get("usage") or {}
                 b.usage["input"] = int(usage.get("input_tokens") or 0)
                 b.usage["output"] = int(usage.get("output_tokens") or 0)
@@ -329,19 +582,31 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                     error = str(ev.get("result") or ev.get("subtype") or "Claude Code reported an error")
                 elif not got_text and isinstance(ev.get("result"), str) and ev["result"].strip():
                     yield b.text(ev["result"].strip())
-        proc.wait(timeout=30)
+                finished = True
+                if persistent:
+                    break                               # the program stays open for the next message
+        if not persistent or not finished:
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                live.close(graceful=False)
     finally:
         stop_watch.set()
-        if token and _approval_server is not None:
-            _approval_server.approvers.pop(token, None)
-        if proc.poll() is None:
-            kill()
+        aborted = signal is not None and getattr(signal, "aborted", False)
+        if persistent and finished and not aborted and live.alive():
+            live.used = time.time()
+            live.busy.release()
+        else:
+            with _LOCK:
+                if _LIVE.get(key) is live:
+                    _LIVE.pop(key)
+            live.close(graceful=finished)
     if signal is not None and getattr(signal, "aborted", False):
         raise AbortedError()
     if error:
         raise ProviderError(f"Claude Code: {error[:500]}", status=400)
-    if proc.returncode not in (0, None):
-        detail = (stderr_box[0] if stderr_box else "").strip()[-500:] or f"exit code {proc.returncode}"
+    if not finished:
+        detail = live.stderr_text().strip()[-500:] or f"exit code {proc.returncode}"
         if "login" in detail.lower() or "auth" in detail.lower():
             detail += " - run `claude` in a terminal once to sign in"
         raise ProviderError(f"Claude Code exited with an error: {detail}", status=400)
@@ -349,5 +614,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
 
 
 def forget_sessions() -> None:
+    """Close every kept-open claude and forget sessions held in memory (the saved list in the agent folder stays)."""
+    close_all()
     with _LOCK:
         _SESSIONS.clear()
