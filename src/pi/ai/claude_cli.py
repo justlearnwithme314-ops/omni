@@ -15,9 +15,18 @@ Code session (`--resume <session id>`) with all its context, tool results includ
 (resuming the session) when the model, thinking level or claudeCli settings change, after a stop (esc), or after
 `idleMinutes` without a message.
 
-Claude Code works with its own tools and its own permission rules: Omni's tools, system prompt and modules are not
-sent to it, and Omni shows Claude Code's answer, with the tools it used shown as thinking lines. Settings
-(`settings.json` -> "claudeCli", all optional):
+Claude Code works with its own tools and its own permission rules, and Omni shows its answer, with the tools it used
+shown as thinking lines. Omni's system prompt is not sent to it. The active profile's own Omni tools (todo, memory,
+web_search, task, ...) are offered to it through Omni's MCP server as `mcp__omni__<name>` and run inside Omni, with
+the profile's gates and hooks - except Omni's file/shell tools (Claude Code has its own), codemode/tool_search and
+cycle_memory (Claude Code compacts its own context). Claude Code asks before using them unless your permission mode
+or allowedTools ("mcp__omni" = all of them) allows them.
+
+Usage: Claude Code's end-of-turn totals add up every API call of the turn (each tool round re-reads the whole
+context), so Omni records the last call's usage - the real context size - with the totals kept as `turnUsage`, and
+takes the context window Claude Code reports for the model (often 1M) instead of a fixed 200k.
+
+Settings (`settings.json` -> "claudeCli", all optional):
 
     "claudeCli": {
       "path": "C:/Users/me/AppData/Roaming/npm/claude.cmd",   # when `claude` is not on PATH
@@ -33,7 +42,8 @@ sent to it, and Omni shows Claude Code's answer, with the tools it used shown as
       "extraArgs": [],
       "persistent": true,                # false: a new claude program per message (the older way)
       "partialMessages": true,           # false: show each message only when it is complete
-      "idleMinutes": 30                  # close a kept-open claude after this long without a message
+      "idleMinutes": 30,                 # close a kept-open claude after this long without a message
+      "omniTools": true                  # false: none of Omni's tools; or a list of names to offer
     }
 
 `/claude-minimal on|off` switches minimal mode and saves it.
@@ -79,6 +89,9 @@ PERMISSION_HELP = {
 # API key): no skills or slash commands, no MCP servers, no hooks or custom status line, no CLAUDE.md or auto memory,
 # and only the built-in tools needed for coding (change them with "tools").
 MINIMAL_TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
+# Omni tools not offered to Claude Code: it has its own file/shell tools, codemode/tool_search are Omni's own model
+# plumbing, and cycle_memory compacts Omni's copy of the chat, not Claude Code's (which compacts itself)
+NOT_BRIDGED = frozenset({"read", "bash", "edit", "write", "grep", "find", "ls", "codemode", "tool_search", "cycle_memory"})
 MINIMAL_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 # Omni's thinking levels -> Claude Code's --effort (low | medium | high | xhigh | max; which apply depends on the model)
 EFFORT = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
@@ -144,33 +157,60 @@ def build_args(model: str, settings: Dict[str, Any], session_id: Optional[str], 
 
 # ------------------------------------------------------------------------------- asking you in Omni
 class _ApprovalServer:
-    """127.0.0.1 endpoint the approval MCP server (claude_approval_mcp.py) posts Claude Code's permission questions to.
-    Each claude run gets its own random token, mapped to the function that asks the user."""
+    """127.0.0.1 endpoint the MCP server (claude_approval_mcp.py) talks to. Each claude run gets its own random token,
+    mapped to the function that asks the user (/approve) and to the bridge that lists and runs Omni's own tools
+    (/tools, /call)."""
 
     def __init__(self) -> None:
         import http.server
         self.approvers: Dict[str, Any] = {}
+        self.bridges: Dict[str, Any] = {}
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_a: Any) -> None:
                 pass
 
-            def do_POST(self) -> None:  # noqa: N802
+            def _find(self, table: Dict[str, Any]) -> Any:
                 import hmac
                 token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
-                fn = next((f for t, f in list(outer.approvers.items()) if hmac.compare_digest(t, token)), None)
+                return next((f for t, f in list(table.items()) if hmac.compare_digest(t, token)), None)
+
+            def do_POST(self) -> None:  # noqa: N802
                 try:
                     body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
                 except ValueError:
                     body = {}
-                if fn is None:
-                    answer = {"behavior": "deny", "message": "unknown approval token"}
-                else:
+                if not isinstance(body, dict):
+                    body = {}
+                path = self.path.split("?")[0].rstrip("/")
+                answer: Any
+                if path.endswith("/tools"):
+                    bridge = self._find(outer.bridges)
                     try:
-                        answer = fn(str(body.get("tool_name") or ""), body.get("input") if isinstance(body.get("input"), dict) else {})
-                    except Exception as e:  # never leave Claude Code waiting
-                        answer = {"behavior": "deny", "message": f"Omni could not ask: {e}"}
+                        answer = {"tools": bridge.list() if bridge is not None else []}
+                    except Exception as e:
+                        answer = {"tools": [], "error": str(e)}
+                elif path.endswith("/call"):
+                    bridge = self._find(outer.bridges)
+                    if bridge is None:
+                        answer = {"content": [{"type": "text", "text": "unknown token"}], "isError": True}
+                    else:
+                        try:
+                            answer = bridge.call(str(body.get("name") or ""),
+                                                 body.get("arguments") if isinstance(body.get("arguments"), dict) else {})
+                        except Exception as e:  # never leave Claude Code waiting
+                            answer = {"content": [{"type": "text", "text": f"Omni tool failed: {type(e).__name__}: {e}"}],
+                                      "isError": True}
+                else:
+                    fn = self._find(outer.approvers)
+                    if fn is None:
+                        answer = {"behavior": "deny", "message": "unknown approval token"}
+                    else:
+                        try:
+                            answer = fn(str(body.get("tool_name") or ""), body.get("input") if isinstance(body.get("input"), dict) else {})
+                        except Exception as e:  # never leave Claude Code waiting
+                            answer = {"behavior": "deny", "message": f"Omni could not ask: {e}"}
                 data = json.dumps(answer).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -183,12 +223,18 @@ class _ApprovalServer:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/approve"
         threading.Thread(target=self.server.serve_forever, daemon=True, name="omni-claude-approvals").start()
 
+    def forget(self, token: Optional[str]) -> None:
+        if token:
+            self.approvers.pop(token, None)
+            self.bridges.pop(token, None)
+
 
 _approval_server: Optional[_ApprovalServer] = None
 
 
-def approval_args(token: str) -> List[str]:
-    """The flags that make Claude Code ask Omni: our MCP server plus --permission-prompt-tool."""
+def approval_args(token: str, ask: bool = True) -> List[str]:
+    """The flags that connect Claude Code to Omni: our MCP server (Omni's tools, and the `approve` tool) plus, when
+    the user is asked, --permission-prompt-tool."""
     global _approval_server
     with _LOCK:
         if _approval_server is None:
@@ -198,7 +244,10 @@ def approval_args(token: str) -> List[str]:
     import sys
     cfg = {"mcpServers": {"omni": {"command": sys.executable, "args": [script],
                                    "env": {"OMNI_APPROVAL_URL": url, "OMNI_APPROVAL_TOKEN": token}}}}
-    return ["--mcp-config", json.dumps(cfg), "--permission-prompt-tool", "mcp__omni__approve", "--permission-prompts", "host"]
+    args = ["--mcp-config", json.dumps(cfg)]
+    if ask:
+        args += ["--permission-prompt-tool", "mcp__omni__approve", "--permission-prompts", "host"]
+    return args
 
 
 def describe_request(tool: str, tool_input: Dict[str, Any]) -> str:
@@ -232,12 +281,16 @@ def conversation_key(context: Dict[str, Any]) -> str:
 
 
 def turn_prompt(context: Dict[str, Any], resuming: bool) -> str:
-    """What to send: the latest user message. A new Claude Code session that starts mid-conversation (Omni was
-    restarted) gets the earlier exchange as a short transcript first, so it has the context."""
+    """What to send: everything new since Claude Code's last answer - your message plus anything Omni or its
+    extensions added after it (they arrive as user messages too), in order. A new Claude Code session that starts
+    mid-conversation (nothing saved to resume) gets the earlier exchange as a short transcript first."""
     msgs = [m for m in context.get("messages") or [] if m.get("role") in ("user", "assistant")]
-    last_user = next((m for m in reversed(msgs) if m.get("role") == "user"), None)
-    latest = _text(last_user.get("content")) if last_user else ""
-    earlier = msgs[:-1] if msgs and msgs[-1] is last_user else msgs
+    cut = len(msgs)
+    while cut > 0 and msgs[cut - 1].get("role") == "user":
+        cut -= 1
+    new = [_text(m.get("content")).strip() for m in msgs[cut:]]
+    latest = "\n\n".join(t for t in new if t)
+    earlier = msgs[:cut]
     if resuming or not earlier:
         return latest
     lines = [f"{'User' if m['role'] == 'user' else 'Assistant'}: {_text(m.get('content')).strip()}" for m in earlier
@@ -392,8 +445,8 @@ class _Live:
                     pipe.close()
             except Exception:
                 pass
-        if self.token and _approval_server is not None:
-            _approval_server.approvers.pop(self.token, None)
+        if _approval_server is not None:
+            _approval_server.forget(self.token)
         for f in self.files:
             try:
                 os.remove(f)
@@ -447,9 +500,17 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         base += ["--include-partial-messages"]          # text as it is written, not a whole message at a time
     approver = options.get("claudeApprover")
     ask = callable(approver) and settings.get("askPermission", True) is not False
+    bridge = options.get("claudeTools")                # Omni's own tools, offered to Claude Code as mcp__omni__*
+    try:
+        bridged = tuple(bridge.names()) if bridge is not None else ()
+    except Exception:
+        bridged = ()
+    if not bridged:
+        bridge = None
     env = build_env(settings)
-    # anything that changes how claude was started means a fresh program (resuming the same Claude Code session)
-    sig = (tuple(cmd), tuple(base), cwd, ask, json.dumps(settings.get("env") or {}, sort_keys=True, default=str))
+    # anything that changes how claude was started means a fresh program (resuming the same Claude Code session);
+    # Claude Code reads the MCP tool list once, so a different set of Omni tools (profile switch) restarts it too
+    sig = (tuple(cmd), tuple(base), cwd, ask, bridged, json.dumps(settings.get("env") or {}, sort_keys=True, default=str))
     try:
         idle_seconds = float(settings.get("idleMinutes", IDLE_SECONDS / 60)) * 60
     except (TypeError, ValueError):
@@ -478,10 +539,13 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         if session_id:
             args += ["--resume", session_id]
         token = None
-        if ask:
+        if ask or bridge is not None:
             token = secrets.token_urlsafe(24)
-            args += approval_args(token)
-            _approval_server.approvers[token] = approver           # type: ignore[union-attr]
+            args += approval_args(token, ask=ask)
+            if ask:
+                _approval_server.approvers[token] = approver       # type: ignore[union-attr]
+            if bridge is not None:
+                _approval_server.bridges[token] = bridge           # type: ignore[union-attr]
         files: List[str] = []
         full = cmd + (_json_args_to_files(args, files) if len(cmd) > 1 else args)
         kwargs: Dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
@@ -489,8 +553,8 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
             proc = _popen(full, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", **kwargs)
         except OSError as e:
-            if token and _approval_server is not None:
-                _approval_server.approvers.pop(token, None)
+            if _approval_server is not None:
+                _approval_server.forget(token)
             for f in files:
                 try:
                     os.remove(f)
@@ -502,8 +566,11 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         if persistent:
             with _LOCK:
                 _LIVE[key] = live
-    elif live.token and _approval_server is not None:
-        _approval_server.approvers[live.token] = approver           # the window that asks you now
+    elif live.token and _approval_server is not None:              # the window and session that answer now
+        if ask:
+            _approval_server.approvers[live.token] = approver
+        if bridge is not None:
+            _approval_server.bridges[live.token] = bridge
     proc = live.proc
     prompt = turn_prompt(context, resuming=reused or bool(session_id))
 
@@ -520,6 +587,8 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     yield {"type": "start"}
     error: Optional[str] = None
     finished = False
+    turn_usage: Dict[str, int] = {}
+    window = 0
     try:
         try:
             if persistent:
@@ -533,6 +602,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         got_text = False
         streamed: set = set()                           # messages whose text/thinking already came in pieces
         current: Optional[str] = None
+        last_call: Dict[str, Any] = {}                  # usage of the latest API call = the real context size
         for line in proc.stdout:
             line = line.strip()
             if not line.startswith("{"):
@@ -550,6 +620,9 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 e = ev.get("event") or {}
                 if e.get("type") == "message_start":
                     current = (e.get("message") or {}).get("id")
+                    last_call = dict((e.get("message") or {}).get("usage") or {})
+                elif e.get("type") == "message_delta" and isinstance(e.get("usage"), dict):
+                    last_call.update({k: v for k, v in e["usage"].items() if isinstance(v, int)})
                 elif e.get("type") == "content_block_delta":
                     d = e.get("delta") or {}
                     if d.get("type") == "text_delta" and d.get("text"):
@@ -562,6 +635,8 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
             elif t == "assistant":
                 msg = ev.get("message") or {}
                 pieces = msg.get("id") in streamed
+                if not ev.get("parent_tool_use_id") and isinstance(msg.get("usage"), dict) and not pieces:
+                    last_call = dict(msg["usage"])
                 for block in msg.get("content") or []:
                     if block.get("type") == "text" and block.get("text") and not pieces:
                         got_text = True
@@ -574,10 +649,18 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 if ev.get("session_id"):
                     remember_session(agent_dir, key, str(ev["session_id"]), cwd)
                 usage = ev.get("usage") or {}
-                b.usage["input"] = int(usage.get("input_tokens") or 0)
-                b.usage["output"] = int(usage.get("output_tokens") or 0)
-                b.usage["cacheRead"] = int(usage.get("cache_read_input_tokens") or 0)
-                b.usage["cacheWrite"] = int(usage.get("cache_creation_input_tokens") or 0)
+                # the turn's totals add up every API call (each tool round re-reads the whole context), so they are
+                # kept apart; Omni's usage is the last call's, which is what the context holds now
+                turn_usage = {"input": int(usage.get("input_tokens") or 0), "output": int(usage.get("output_tokens") or 0),
+                              "cacheRead": int(usage.get("cache_read_input_tokens") or 0),
+                              "cacheWrite": int(usage.get("cache_creation_input_tokens") or 0)}
+                its = usage.get("iterations")
+                last = its[-1] if isinstance(its, list) and its and isinstance(its[-1], dict) else (last_call or usage)
+                b.usage["input"] = int(last.get("input_tokens") or 0)
+                b.usage["output"] = int(last.get("output_tokens") or 0)
+                b.usage["cacheRead"] = int(last.get("cache_read_input_tokens") or 0)
+                b.usage["cacheWrite"] = int(last.get("cache_creation_input_tokens") or 0)
+                window = _context_window(ev.get("modelUsage"), str(model.get("cliModel") or model.get("id") or ""))
                 if ev.get("is_error") or str(ev.get("subtype") or "").startswith("error"):
                     error = str(ev.get("result") or ev.get("subtype") or "Claude Code reported an error")
                 elif not got_text and isinstance(ev.get("result"), str) and ev["result"].strip():
@@ -610,7 +693,25 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         if "login" in detail.lower() or "auth" in detail.lower():
             detail += " - run `claude` in a terminal once to sign in"
         raise ProviderError(f"Claude Code exited with an error: {detail}", status=400)
-    yield {"type": "done", "message": b.message()}
+    message = b.message()
+    if turn_usage:
+        message["turnUsage"] = turn_usage
+    if window:
+        message["contextWindow"] = window
+        model["contextWindow"] = window                 # what Claude Code says this model has (often 1M)
+    yield {"type": "done", "message": message}
+
+
+def _context_window(model_usage: Any, alias: str) -> int:
+    """The context window Claude Code reports for the main model (result.modelUsage[...].contextWindow)."""
+    if not isinstance(model_usage, dict):
+        return 0
+    rows = [(k, v) for k, v in model_usage.items() if isinstance(v, dict) and v.get("contextWindow")]
+    pick = [v for k, v in rows if alias and alias.lower() in k.lower()] or [v for _, v in rows]
+    try:
+        return int(max(int(v["contextWindow"]) for v in pick)) if pick else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def forget_sessions() -> None:

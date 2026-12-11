@@ -180,6 +180,33 @@ class SessionOptions:
     capabilities: Optional[List[str]] = None  # explicit capability list (overrides the profile and the user overlay)
 
 
+
+class _ClaudeToolBridge:
+    """Omni's own tools for Claude Code (claude-cli): listed and run through the session's normal tool pipeline (gates,
+    hooks, permission prompts) when Claude Code calls mcp__omni__<name>. Called from the approval server's thread."""
+
+    def __init__(self, session: "AgentSession"):
+        self.s = session
+
+    def names(self) -> List[str]:
+        return [t.name for t in self.s.claude_bridged_tools()]
+
+    def list(self) -> List[Dict[str, Any]]:
+        out = []
+        for t in self.s.claude_bridged_tools():
+            schema = t.parameters if isinstance(t.parameters, dict) and t.parameters else {"type": "object", "properties": {}}
+            out.append({"name": t.name, "description": (t.description or t.name)[:4000], "inputSchema": schema})
+        return out
+
+    def call(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        tools = {t.name: t for t in self.s.claude_bridged_tools()}
+        if name not in tools:
+            return {"content": [{"type": "text", "text": f"Omni tool {name} is not available in this profile"}], "isError": True}
+        import uuid as _uuid
+        msg = self.s._run_tool({"id": f"claude-{_uuid.uuid4().hex[:12]}", "name": name, "arguments": args}, tools,
+                               nested=self.s.signal is None)
+        return {"content": msg.get("content") or [], "isError": bool(msg.get("isError"))}
+
 class AgentSession:
     def __init__(self, opts: SessionOptions, ui: Any = None):
         self.opts = opts
@@ -842,6 +869,8 @@ class AgentSession:
                 if r.get("systemPrompt"):
                     self.forced_system_prompt = r["systemPrompt"]
                 for cm in r.get("messages") or ([r["message"]] if r.get("message") else []):
+                    if cm.get("customType") == "auto-compact-gate" and (self.model or {}).get("api") == "claude-cli":
+                        continue        # Claude Code compacts its own context and cannot call Omni's cycle_memory
                     extra.append({"role": "custom", "customType": cm.get("customType", "extension"), "content": cm.get("content", ""),
                                   "display": cm.get("display", True), "details": cm.get("details"), "timestamp": now_ms()})
             for m in new_messages + extra + self.next_turn_messages:
@@ -1014,6 +1043,23 @@ class AgentSession:
             return {"behavior": "allow"}
         return {"behavior": "deny", "message": "The user denied this in Omni."}
 
+    def claude_bridged_tools(self) -> List[ToolDef]:
+        """The active profile's Omni tools that Claude Code (claude-cli models) gets as mcp__omni__<name>.
+        claudeCli.omniTools: true (default) = all of them, false = none, or a list of names."""
+        from .ai.claude_cli import NOT_BRIDGED
+        cfg = (self.settings.get("claudeCli") or {}).get("omniTools", True)
+        if cfg is False:
+            return []
+        wanted = {str(n) for n in cfg} if isinstance(cfg, list) else None
+        out = []
+        for t in self.active_tools():
+            if t.name in NOT_BRIDGED or self.exposure_of(t) in ("codemode", "deferred"):
+                continue
+            if wanted is not None and t.name not in wanted:
+                continue
+            out.append(t)
+        return out
+
     def _builtin_antigravity(self, model: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """OMP has one Antigravity provider. A model of the pi-antigravity extension's `antigravity` provider runs on
         the built-in `google-antigravity` (OMP's sign-in and request) when you are signed in to it, unless the
@@ -1100,7 +1146,8 @@ class AgentSession:
                     options["projectId"] = self.auth.credential_extra(model["provider"]).get("projectId")
                 elif model.get("api") == "claude-cli":  # Claude Code runs in this session's folder, with its settings
                     options.update({"cwd": self.cwd, "claudeCli": self.settings.get("claudeCli") or {},
-                                    "sessionKey": self.sessions.session_id, "agentDir": str(self.agent_dir)})
+                                    "sessionKey": self.sessions.session_id, "agentDir": str(self.agent_dir),
+                                    "claudeTools": _ClaudeToolBridge(self)})
                     if getattr(self.ui, "has_ui", False):  # its permission questions come to you here
                         options["claudeApprover"] = self._claude_approve
                 elif model.get("api") in ("openai-codex-responses", "github-copilot"):  # ChatGPT workspace / GHE host
@@ -1419,6 +1466,9 @@ class AgentSession:
             m = msgs[i]
             if m.get("role") == "assistant" and m.get("usage") and m.get("stopReason") not in ("error", "aborted"):
                 u = m["usage"]
+                if m.get("contextWindow") and m.get("model") == (self.model or {}).get("id") \
+                        and m.get("provider") == (self.model or {}).get("provider"):
+                    window = int(m["contextWindow"])              # as reported by Claude Code (claude-cli)
                 tokens = u.get("input", 0) + u.get("cacheRead", 0) + u.get("cacheWrite", 0) + u.get("output", 0)
                 last_idx = i
                 break
@@ -1433,7 +1483,7 @@ class AgentSession:
                 m = e["message"]
                 t["messages"] += 1
                 if m.get("role") == "assistant":
-                    u = m.get("usage") or {}
+                    u = m.get("turnUsage") or m.get("usage") or {}       # claude-cli: all API calls of the turn
                     for k in ("input", "output", "cacheRead", "cacheWrite"):
                         t[k] += u.get(k, 0) or 0
                     t["cost"] += (u.get("cost") or {}).get("total", 0) or 0

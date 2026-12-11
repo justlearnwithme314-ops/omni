@@ -34,6 +34,13 @@ def turn(prompt):
         import time; time.sleep(60)
     if "ERROR-RESULT" in prompt:
         out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "tool denied", "session_id": sid}); return
+    if "MULTI" in prompt:              # three API calls in one turn: the totals count the context three times
+        out({"type": "assistant", "message": {"id": "c3", "content": [{"type": "text", "text": "done"}],
+             "usage": {"input_tokens": 2, "cache_read_input_tokens": 120000, "cache_creation_input_tokens": 500, "output_tokens": 40}}})
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "done", "session_id": sid,
+             "usage": {"input_tokens": 6, "cache_read_input_tokens": 350000, "cache_creation_input_tokens": 9000, "output_tokens": 300,
+                       "iterations": [{"input_tokens": 2, "cache_read_input_tokens": 120000, "cache_creation_input_tokens": 500, "output_tokens": 40}]},
+             "modelUsage": {"claude-haiku-5-5": {"contextWindow": 1000000}, "claude-other": {"contextWindow": 200000}}}); return
     out({"type": "assistant", "message": {"id": "m1", "content": [{"type": "thinking", "thinking": "Let me look."},
          {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.txt"}}]}})
     out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "hello"}]}})
@@ -138,6 +145,24 @@ class TestClaudeCli(Round):
         self.assertIn("Assistant: The file says hello.", p)
         self.assertTrue(p.endswith("Now: follow up"))
 
+    def test_messages_added_after_yours_do_not_replace_it(self):
+        ctx = {"messages": [{"role": "user", "content": "first"}, {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+                            {"role": "user", "content": "did the changes work?"},
+                            {"role": "user", "content": [{"type": "text", "text": "Reminder from an extension."}]}]}
+        self.assertEqual(claude_cli.turn_prompt(ctx, resuming=True), "did the changes work?\n\nReminder from an extension.")
+        fresh = claude_cli.turn_prompt(ctx, resuming=False)
+        self.assertTrue(fresh.endswith("Now: did the changes work?\n\nReminder from an extension."))
+        self.assertIn("User: first", fresh)
+        self.assertNotIn("User: did the changes", fresh)
+
+    def test_the_compaction_nudge_is_not_sent_to_claude_code(self):
+        s = self.session_with()
+        gate = {"message": {"customType": "auto-compact-gate", "content": "URGENT: call cycle_memory", "display": False}}
+        with unittest.mock.patch.object(s, "emit", side_effect=lambda name, *a, **k: gate if name == "before_agent_start" else None):
+            s.prompt("are you there?")
+        self.assertEqual(self.calls()[0]["prompt"], "are you there?")
+        self.assertFalse(any("auto-compact-gate" in json.dumps(e) for e in s.sessions.entries))
+
     def test_conversations_that_start_alike_stay_apart(self):
         a, b = self.session_with(), self.session_with()
         a.prompt("hi")
@@ -181,6 +206,44 @@ class TestClaudeCli(Round):
         list(claude_cli.stream_claude_cli(model, {"messages": [{"role": "user", "content": "again"}]}, opts))
         last = self.calls()[-1]
         self.assertEqual(last["args"][last["args"].index("--resume") + 1], "sess-123")
+
+    def test_usage_is_the_last_call_and_the_window_is_claude_codes(self):
+        s = self.session_with()
+        s.prompt("MULTI step")
+        m = self.assistant(s)
+        self.assertEqual((m["usage"]["input"], m["usage"]["cacheRead"], m["usage"]["cacheWrite"], m["usage"]["output"]),
+                         (2, 120000, 500, 40))                                           # what the context holds now
+        self.assertEqual(m["turnUsage"], {"input": 6, "output": 300, "cacheRead": 350000, "cacheWrite": 9000})
+        self.assertEqual(m["contextWindow"], 1000000)
+        u = s.context_usage()
+        self.assertEqual(u["contextWindow"], 1000000)
+        self.assertLess(u["percent"], 15)                                                # not 35% of 1M, not 175% of 200k
+        self.assertEqual(s.totals()["cacheRead"], 350000)                               # totals still count everything
+
+    def test_omni_tools_are_offered_without_a_window(self):
+        s = self.session_with()                                                          # tcoder: todo, task, ask, fetch
+        s.prompt("hi")
+        args = self.calls()[0]["args"]
+        self.assertIn("--mcp-config", args)
+        self.assertNotIn("--permission-prompt-tool", args)                               # nobody to ask headless
+        names = [t.name for t in s.claude_bridged_tools()]
+        self.assertTrue({"todo", "fetch"} <= set(names))
+        self.assertFalse({"read", "bash", "edit", "write", "codemode", "tool_search"} & set(names))
+        off = self.session_with(omniTools=False)
+        off.prompt("hi")
+        self.assertNotIn("--mcp-config", self.calls()[1]["args"])
+        some = self.session_with(omniTools=["fetch"])
+        self.assertEqual([t.name for t in some.claude_bridged_tools()], ["fetch"])
+
+    def test_a_different_tool_set_restarts_claude_on_the_same_session(self):
+        s = self.session_with(omniTools=["todo"])
+        s.prompt("first")
+        orig = s.settings.get
+        s.settings.get = lambda k, d=None: {"path": str(self.exe), "omniTools": ["todo", "fetch"]} if k == "claudeCli" else orig(k, d)
+        s.prompt("second")
+        first, second = self.calls()
+        self.assertNotEqual(first["pid"], second["pid"])
+        self.assertEqual(second["args"][second["args"].index("--resume") + 1], "sess-123")
 
     def test_one_program_per_message_when_not_persistent(self):
         s = self.session_with(persistent=False, partialMessages=False)

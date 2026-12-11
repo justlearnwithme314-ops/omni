@@ -1,9 +1,15 @@
-"""A tiny MCP server (stdio) that Claude Code consults for permission questions (`--permission-prompt-tool`).
+"""A tiny MCP server (stdio) that connects Claude Code to the Omni session that started it.
 
-Claude Code starts it with `--mcp-config`; its one tool, `approve`, forwards each question to the Omni session that
-started Claude Code (an HTTP endpoint on 127.0.0.1 with a random token, from OMNI_APPROVAL_URL / OMNI_APPROVAL_TOKEN)
-and returns Omni's answer: {"behavior": "allow", "updatedInput": {...}} or {"behavior": "deny", "message": "..."}.
-If Omni cannot be reached the answer is deny. Standard library only; run as `python claude_approval_mcp.py`.
+Claude Code starts it with `--mcp-config`. It talks to Omni over an HTTP endpoint on 127.0.0.1 with a random token
+(OMNI_APPROVAL_URL / OMNI_APPROVAL_TOKEN) and offers:
+
+  approve   Claude Code's permission questions (`--permission-prompt-tool mcp__omni__approve`), answered by the user in
+            Omni: {"behavior": "allow", "updatedInput": {...}} or {"behavior": "deny", "message": "..."}. If Omni cannot
+            be reached the answer is deny.
+  <tools>   the active profile's own Omni tools (todo, memory, web search, ...), listed by Omni (/tools) and run inside
+            Omni (/call) with its gates and hooks; Claude Code sees them as mcp__omni__<name>.
+
+Standard library only; run as `python claude_approval_mcp.py`.
 """
 from __future__ import annotations
 
@@ -12,7 +18,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 PROTOCOL = "2025-06-18"
 TOOL = {
@@ -42,6 +48,35 @@ def ask_omni(args: Dict[str, Any]) -> Dict[str, Any]:
     return {"behavior": "deny", "message": str(answer.get("message") or "The user denied this in Omni.")}
 
 
+def _post(path: str, body: Dict[str, Any], timeout: float) -> Any:
+    url, token = os.environ.get("OMNI_APPROVAL_URL"), os.environ.get("OMNI_APPROVAL_TOKEN", "")
+    if not url:
+        raise OSError("Omni is not listening")
+    base = url.rsplit("/", 1)[0]
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def omni_tools() -> List[Dict[str, Any]]:
+    """The Omni tools offered to Claude Code (name, description, inputSchema); none when Omni cannot be reached."""
+    try:
+        tools = _post("/tools", {}, 30).get("tools") or []
+    except (urllib.error.URLError, OSError, ValueError, AttributeError):
+        return []
+    return [t for t in tools if isinstance(t, dict) and t.get("name") and t.get("name") != "approve"]
+
+
+def call_omni_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        r = _post("/call", {"name": name, "arguments": arguments}, 60 * 60)     # tools (and their approvals) may take long
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return {"content": [{"type": "text", "text": f"Could not reach Omni to run {name}: {e}"}], "isError": True}
+    content = [b for b in (r.get("content") or []) if isinstance(b, dict) and b.get("type") in ("text", "image")]
+    return {"content": content or [{"type": "text", "text": "(no output)"}], "isError": bool(r.get("isError"))}
+
+
 def handle(msg: Dict[str, Any]) -> Any:
     method, mid = msg.get("method"), msg.get("id")
     if mid is None:                                   # notifications (initialized, cancelled ...) need no answer
@@ -49,15 +84,19 @@ def handle(msg: Dict[str, Any]) -> Any:
     if method == "initialize":
         version = (msg.get("params") or {}).get("protocolVersion") or PROTOCOL
         result: Any = {"protocolVersion": version, "capabilities": {"tools": {}},
-                       "serverInfo": {"name": "omni-approval", "version": "1.0"}}
+                       "serverInfo": {"name": "omni", "version": "1.1"}}
     elif method == "tools/list":
-        result = {"tools": [TOOL]}
+        result = {"tools": [TOOL] + omni_tools()}
     elif method == "tools/call":
         params = msg.get("params") or {}
-        if params.get("name") != "approve":
-            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool {params.get('name')}"}}
-        answer = ask_omni(params.get("arguments") or {})
-        result = {"content": [{"type": "text", "text": json.dumps(answer)}]}
+        if params.get("name") == "approve":
+            answer = ask_omni(params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": json.dumps(answer)}]}
+        elif params.get("name"):
+            args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            result = call_omni_tool(str(params["name"]), args)
+        else:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "missing tool name"}}
     elif method == "ping":
         result = {}
     else:
@@ -66,6 +105,16 @@ def handle(msg: Dict[str, Any]) -> Any:
 
 
 def main() -> int:
+    import threading
+    wlock = threading.Lock()
+
+    def answer(msg: Dict[str, Any]) -> None:
+        reply = handle(msg)
+        if reply is not None:
+            with wlock:
+                sys.stdout.write(json.dumps(reply) + "\n")
+                sys.stdout.flush()
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -74,10 +123,10 @@ def main() -> int:
             msg = json.loads(line)
         except ValueError:
             continue
-        reply = handle(msg)
-        if reply is not None:
-            sys.stdout.write(json.dumps(reply) + "\n")
-            sys.stdout.flush()
+        if msg.get("method") == "tools/call":           # a long tool must not hold up a permission question
+            threading.Thread(target=answer, args=(msg,), daemon=True).start()
+        else:
+            answer(msg)
     return 0
 
 

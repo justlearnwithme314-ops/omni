@@ -274,10 +274,15 @@ The gateway also has a send-only **webhook** channel (`{"type": "webhook", "url"
 
 Outside the capability system:
 - **Claude Code as a model** (`claude-cli` provider): `/model` -> `claude-cli` -> `haiku` | `sonnet` | `opus` runs the
-  official, unmodified `claude` program for each turn (`claude -p --output-format stream-json`, `--resume` to
-  continue), signed in on its own; Omni never touches its credentials. Claude Code uses its own tools and permission
-  rules; settings under `"claudeCli"` (`path`, `permissionMode`, `allowedTools`, `appendSystemPrompt`). Whether a
-  Claude subscription may be used this way is the user's call under Anthropic's terms; a Console API key avoids it.
+  official, unmodified `claude` program, signed in on its own; Omni never touches its credentials. One `claude` stays
+  open per conversation (`--input-format stream-json`), answers stream in as they are written, and the Claude Code
+  session is saved per Omni session (`claude-cli-sessions.json`) so `--resume` continues it after a restart. Claude
+  Code uses its own file/shell tools and permission rules; the active profile's other Omni tools (todo, memory,
+  web_search, task, extension tools ...) are offered to it as `mcp__omni__<name>` and run inside Omni with the
+  profile's gates. Usage is the last API call's (the real context size) against the context window Claude Code
+  reports. Settings under `"claudeCli"`: `path`, `permissionMode`, `allowedTools`, `appendSystemPrompt`, `minimal`,
+  `omniTools`, `persistent`, `partialMessages`, `idleMinutes` (see src/pi/ai/claude_cli.py). Whether a Claude
+  subscription may be used this way is the user's call under Anthropic's terms; a Console API key avoids it.
 - **Web interface** (Hermes dashboard, OpenClaw control UI): `omni web` opens the agent in a browser tab on this
   machine: streamed answers, folded tool calls, slash commands, pickers and confirmations as dialogs. The address
   carries a random access key; one page, no external resources. The header lists this folder's sessions (switch or

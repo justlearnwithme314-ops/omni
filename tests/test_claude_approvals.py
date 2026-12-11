@@ -25,7 +25,10 @@ class TestMcpServer(unittest.TestCase):
         tools = mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
         self.assertEqual([t["name"] for t in tools], ["approve"])
         self.assertEqual(mcp.handle({"jsonrpc": "2.0", "id": 3, "method": "nope"})["error"]["code"], -32601)
-        bad = mcp.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "other"}})
+        with mock.patch.dict(os.environ, {"OMNI_APPROVAL_URL": ""}):
+            other = mcp.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "other"}})
+        self.assertTrue(other["result"]["isError"])                                  # Omni's tools need Omni
+        bad = mcp.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {}})
         self.assertEqual(bad["error"]["code"], -32602)
 
     def test_without_omni_it_denies(self):
@@ -64,6 +67,52 @@ class TestMcpServer(unittest.TestCase):
                              capture_output=True, text=True, timeout=30).stdout
         replies = [json.loads(line) for line in out.splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in replies], [1, 2])
+
+
+class TestOmniToolsForClaude(CapCase):
+    def test_round_trip_through_the_mcp_script(self):
+        from src.pi.agent import _ClaudeToolBridge
+        from src.pi.tools.base import ToolDef
+        s = self.session(profile="tcoder")
+        seen = []
+
+        def run(_id, params, _signal, _update, _ctx):
+            seen.append(params)
+            return {"content": [{"type": "text", "text": f"echo: {params.get('text')}"}]}
+        echo = ToolDef(name="echo", label="echo", description="Echo text back.",
+                       parameters={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+                       execute=run)
+        s.claude_bridged_tools = lambda: [echo]
+        args = claude_cli.approval_args("TOKEN-T", ask=False)
+        self.assertNotIn("--permission-prompt-tool", args)
+        claude_cli._approval_server.bridges["TOKEN-T"] = _ClaudeToolBridge(s)
+        self.addCleanup(claude_cli._approval_server.forget, "TOKEN-T")
+        env = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["omni"]["env"]
+        msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "echo", "arguments": {"text": "hi"}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "echo", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "read", "arguments": {"path": "x"}}}]
+        proc = subprocess.Popen([sys.executable, str(SCRIPT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                env={**os.environ, **env})
+        for m in msgs:                                                   # calls answer on their own threads
+            proc.stdin.write(json.dumps(m) + "\n")
+        proc.stdin.flush()
+        replies = {}
+        while len(replies) < 5:
+            r = json.loads(proc.stdout.readline())
+            replies[r["id"]] = r
+        proc.stdin.close()
+        proc.wait(timeout=30)
+        proc.stdout.close()
+        tools = replies[2]["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["approve", "echo"])
+        self.assertEqual(tools[1]["inputSchema"]["required"], ["text"])
+        self.assertEqual(replies[3]["result"], {"content": [{"type": "text", "text": "echo: hi"}], "isError": False})
+        self.assertTrue(replies[4]["result"]["isError"])                    # Omni's own validation ran
+        self.assertIn("missing", replies[4]["result"]["content"][0]["text"])
+        self.assertTrue(replies[5]["result"]["isError"])                    # only the offered tools
+        self.assertEqual(seen, [{"text": "hi"}])
 
 
 class TestAskingInOmni(CapCase):
