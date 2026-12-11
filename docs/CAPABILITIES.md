@@ -273,6 +273,11 @@ The gateway also has a send-only **webhook** channel (`{"type": "webhook", "url"
 - **`auto-title`** (Hermes, OpenClaw): names an unnamed session after its first exchange with one tiny model call.
 
 Outside the capability system:
+- **Claude Code as a model** (`claude-cli` provider): `/model` -> `claude-cli` -> `haiku` | `sonnet` | `opus` runs the
+  official, unmodified `claude` program for each turn (`claude -p --output-format stream-json`, `--resume` to
+  continue), signed in on its own; Omni never touches its credentials. Claude Code uses its own tools and permission
+  rules; settings under `"claudeCli"` (`path`, `permissionMode`, `allowedTools`, `appendSystemPrompt`). Whether a
+  Claude subscription may be used this way is the user's call under Anthropic's terms; a Console API key avoids it.
 - **Web interface** (Hermes dashboard, OpenClaw control UI): `omni web` opens the agent in a browser tab on this
   machine: streamed answers, folded tool calls, slash commands, pickers and confirmations as dialogs. The address
   carries a random access key; one page, no external resources. The header lists this folder's sessions (switch or
