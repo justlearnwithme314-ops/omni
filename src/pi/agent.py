@@ -1083,6 +1083,8 @@ class AgentSession:
                            "signal": self.signal, "onResponse": self._on_provider_response, "headers": merged_headers}
                 if model.get("api") == "google-antigravity":  # the Cloud Code project found at sign-in
                     options["projectId"] = self.auth.credential_extra(model["provider"]).get("projectId")
+                elif model.get("api") == "claude-cli":  # Claude Code runs in this session's folder, with its settings
+                    options.update({"cwd": self.cwd, "claudeCli": self.settings.get("claudeCli") or {}})
                 elif model.get("api") in ("openai-codex-responses", "github-copilot"):  # ChatGPT workspace / GHE host
                     extra = self.auth.credential_extra(model["provider"])
                     options.update({k: extra[k] for k in ("accountId", "enterpriseUrl") if extra.get(k)})

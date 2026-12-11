@@ -1157,6 +1157,14 @@ register_api("openai-codex-responses", stream_codex)   # /login openai-codex
 register_api("github-copilot", stream_copilot)         # /login github-copilot
 
 
+def _stream_claude_cli(model, context, options):
+    from .claude_cli import stream_claude_cli
+    return stream_claude_cli(model, context, options)
+
+
+register_api("claude-cli", _stream_claude_cli)         # the official `claude` program (Claude Code) as a model
+
+
 def stream(model: Dict[str, Any], context: Dict[str, Any], options: Dict[str, Any]) -> Iterator[Dict[str, Any]]:
     fn = APIS.get(model.get("api") or "")
     if fn is None:
