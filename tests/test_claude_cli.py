@@ -19,7 +19,9 @@ log = pathlib.Path(__file__).with_name("calls.jsonl")
 prompt = sys.stdin.read()
 args = sys.argv[1:]
 with log.open("a", encoding="utf-8") as f:
-    f.write(json.dumps({"args": args, "prompt": prompt}) + "\n")
+    import os
+    env = {k: os.environ.get(k) for k in ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "MY_FLAG")}
+    f.write(json.dumps({"args": args, "prompt": prompt, "env": env}) + "\n")
 if "FAIL-LOGIN" in prompt:
     sys.stderr.write("Invalid API key - please run /login\n"); sys.exit(1)
 sid = args[args.index("--resume") + 1] if "--resume" in args else "sess-123"
@@ -125,6 +127,38 @@ class TestClaudeCli(Round):
         args = self.calls()[0]["args"]
         self.assertEqual(args[args.index("--effort") + 1], "high")
 
+    def test_minimal_mode(self):
+        args = claude_cli.build_args("sonnet", {"minimal": True}, None)
+        for flag in ("--disable-slash-commands", "--strict-mcp-config"):
+            self.assertIn(flag, args)
+        self.assertEqual(args[args.index("--tools") + 1], "Bash,Read,Edit,Write,Glob,Grep")
+        self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"disableAllHooks": True})
+        self.assertEqual(claude_cli.build_env({"minimal": True}, {})["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1")
+        plain = claude_cli.build_args("sonnet", {}, None)
+        for flag in ("--disable-slash-commands", "--strict-mcp-config", "--tools", "--settings"):
+            self.assertNotIn(flag, plain)
+        self.assertNotIn("CLAUDE_CODE_DISABLE_CLAUDE_MDS", claude_cli.build_env({}, {}))
+
+    def test_tools_settings_and_env_options(self):
+        none = claude_cli.build_args("haiku", {"minimal": True, "tools": ""}, None)
+        self.assertEqual(none[none.index("--tools") + 1], "")                        # every built-in tool off
+        listed = claude_cli.build_args("haiku", {"tools": ["Read", "Grep"]}, None)
+        self.assertEqual(listed[listed.index("--tools") + 1], "Read,Grep")
+        merged = claude_cli.build_args("haiku", {"minimal": True, "settings": {"model": "x", "disableAllHooks": False}}, None)
+        self.assertEqual(json.loads(merged[merged.index("--settings") + 1]), {"model": "x", "disableAllHooks": False})  # yours wins
+        sp = claude_cli.build_args("haiku", {"systemPrompt": "Only code."}, None)
+        self.assertEqual(sp[sp.index("--system-prompt") + 1], "Only code.")
+        self.assertEqual(claude_cli.build_env({"env": {"MY_FLAG": 1}}, {"A": "b"}), {"A": "b", "MY_FLAG": "1"})
+
+    def test_minimal_mode_reaches_the_real_process(self):
+        s = self.session_with(minimal=True, env={"MY_FLAG": "yes"})
+        s.prompt("hi")
+        call = self.calls()[0]
+        self.assertIn("--disable-slash-commands", call["args"])
+        self.assertEqual(call["env"], {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "MY_FLAG": "yes"})
+        i = call["args"].index("--tools")
+        self.assertTrue(call["args"][i + 2].startswith("--"))                          # the list ends before the next flag
+
     def test_every_documented_permission_mode_is_accepted(self):
         for mode in ("default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"):
             args = claude_cli.build_args("haiku", {"permissionMode": mode}, None)
@@ -229,6 +263,20 @@ class TestPermissionCommand(CapCase):
         self.assertIsNone(self.saved(s) if (Path(s.agent_dir) / "settings.json").exists() else None)
         self.run_cmd(s, pick=5, confirm=True)
         self.assertEqual(self.saved(s), "bypassPermissions")
+
+    def test_claude_minimal_command(self):
+        from src.pi.commands import Commands
+        s = self.session(profile="tcoder")
+        p = PickPort()
+        Commands(s, p).run("claude-minimal", "")
+        self.assertIn("minimal mode is off", p.notes[-1][1])
+        Commands(s, p).run("claude-minimal", "on")
+        self.assertIs(json.loads((Path(s.agent_dir) / "settings.json").read_text(encoding="utf-8"))["claudeCli"]["minimal"], True)
+        self.assertIn("Tools: Bash,Read,Edit,Write,Glob,Grep", (Commands(s, p).run("claude-minimal", "status"), p.notes[-1][1])[1])
+        Commands(s, p).run("claude-minimal", "off")
+        self.assertIs(s.settings.get("claudeCli")["minimal"], False)
+        Commands(s, p).run("claude-minimal", "maybe")
+        self.assertEqual(p.notes[-1][0], "error")
 
     def test_other_settings_are_kept(self):
         s = self.session(profile="tcoder")
