@@ -243,6 +243,7 @@ class TestUpdate(unittest.TestCase):
         self.assertIn("local changes", text)
         self.assertNotIn("x.pyc", text)
         self.assertIn("up to date (abc1234)", self.run_update(FakeGit())[1])
+        self.assertIn("up to date", self.run_update(FakeGit(status=(0, " M omni.config.json\n")))[1])   # your profile choice
         code, text = self.run_update(FakeGit(heads=["aaa1111", "bbb2222"], log=(0, "bbb2222 Add things\n")))
         self.assertEqual(code, 0)
         self.assertIn("Updated aaa1111 -> bbb2222 (1 commit(s))", text)

@@ -186,8 +186,10 @@ def update(root: Path, run: Callable[..., Any] = subprocess.run) -> int:
         if git("rev-parse", "--is-inside-work-tree").returncode != 0:
             print(f"  Omni at {root} is not a git checkout; update it the way you installed it.")
             return 1
+        # omni.config.json holds your active profile / skin (written by /profile), not code: it does not block an
+        # update - git itself refuses to fast-forward over it if the update would change it too
         dirty = [l for l in git("status", "--porcelain", "--untracked-files=no").stdout.splitlines()
-                 if l.strip() and not l.strip().endswith((".pyc", ".sqlite"))]
+                 if l.strip() and not l.strip().endswith((".pyc", ".sqlite", "omni.config.json"))]
         if dirty:
             print("  You have local changes in the Omni checkout; commit or stash them first:\n" + "\n".join(f"    {l}" for l in dirty[:10]))
             return 1
