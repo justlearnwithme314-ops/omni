@@ -10,6 +10,10 @@ credentials database:
     OMNI_CONFIG     a copy of harness.config.json with every plugin system enabled
     OMNI_AUTH_DB    scratch credentials database
     OMNI_HISTORY    scratch prompt-history file
+
+The project's own omni.config.json (active profile, skin, feature toggles) is still written by some code paths
+(CommandRegistry.apply_profile, ThemeManager, PetdexManager, FeatureManager, set_active_profile), so its exact
+bytes are saved here and put back when the test run ends.
 """
 
 import atexit
@@ -22,6 +26,33 @@ import tempfile
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _installed = False
 TMP = ""
+
+
+def _protect(path: str) -> None:
+    """Put `path` back exactly as it was (or remove it if it did not exist) when the test process exits."""
+    try:
+        with open(path, "rb") as f:
+            original = f.read()
+    except OSError:
+        original = None
+
+    def restore() -> None:
+        try:
+            if original is None:
+                if os.path.exists(path):
+                    os.remove(path)
+                return
+            with open(path, "rb") as f:
+                if f.read() == original:
+                    return
+        except OSError:
+            pass
+        try:
+            with open(path, "wb") as f:
+                f.write(original)
+        except OSError:
+            pass
+    atexit.register(restore)
 
 
 def install() -> str:
@@ -67,6 +98,7 @@ def install() -> str:
         json.dump(cfg, f, indent=2)
 
     atexit.register(shutil.rmtree, TMP, True)
+    _protect(os.path.join(_ROOT, "omni.config.json"))
     _installed = True
     return TMP
 
