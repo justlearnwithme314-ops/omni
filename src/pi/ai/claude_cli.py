@@ -27,8 +27,9 @@ sent to it, and Omni shows Claude Code's answer, with the tools it used shown as
 
 `/claude-minimal on|off` switches minimal mode and saves it.
 
-With "default", Claude Code refuses tool uses that would need your approval, because nobody can answer its prompt
-in this mode. Allow what you trust with `permissionMode` or `allowedTools`; nothing is allowed by default.
+When Omni has a window, Claude Code's permission questions come to you there (allow once, allow that tool for the
+rest of the session, or deny) through a small approval tool Omni gives it (`--permission-prompt-tool`); set
+"askPermission": false to turn that off. Without a window (omni -p), questions are refused. Allow what you trust with `permissionMode` or `allowedTools`; nothing is allowed by default.
 `/claude-permissions` picks the mode and saves it to settings.json. Omni's thinking level (shift+tab) is passed as
 `--effort`; "off" passes none, so the model's own default applies.
 
@@ -124,6 +125,72 @@ def build_args(model: str, settings: Dict[str, Any], session_id: Optional[str], 
     return args
 
 
+# ------------------------------------------------------------------------------- asking you in Omni
+class _ApprovalServer:
+    """127.0.0.1 endpoint the approval MCP server (claude_approval_mcp.py) posts Claude Code's permission questions to.
+    Each claude run gets its own random token, mapped to the function that asks the user."""
+
+    def __init__(self) -> None:
+        import http.server
+        self.approvers: Dict[str, Any] = {}
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                import hmac
+                token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+                fn = next((f for t, f in list(outer.approvers.items()) if hmac.compare_digest(t, token)), None)
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                except ValueError:
+                    body = {}
+                if fn is None:
+                    answer = {"behavior": "deny", "message": "unknown approval token"}
+                else:
+                    try:
+                        answer = fn(str(body.get("tool_name") or ""), body.get("input") if isinstance(body.get("input"), dict) else {})
+                    except Exception as e:  # never leave Claude Code waiting
+                        answer = {"behavior": "deny", "message": f"Omni could not ask: {e}"}
+                data = json.dumps(answer).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/approve"
+        threading.Thread(target=self.server.serve_forever, daemon=True, name="omni-claude-approvals").start()
+
+
+_approval_server: Optional[_ApprovalServer] = None
+
+
+def approval_args(token: str) -> List[str]:
+    """The flags that make Claude Code ask Omni: our MCP server plus --permission-prompt-tool."""
+    global _approval_server
+    with _LOCK:
+        if _approval_server is None:
+            _approval_server = _ApprovalServer()
+        url = _approval_server.url
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_approval_mcp.py")
+    import sys
+    cfg = {"mcpServers": {"omni": {"command": sys.executable, "args": [script],
+                                   "env": {"OMNI_APPROVAL_URL": url, "OMNI_APPROVAL_TOKEN": token}}}}
+    return ["--mcp-config", json.dumps(cfg), "--permission-prompt-tool", "mcp__omni__approve", "--permission-prompts", "host"]
+
+
+def describe_request(tool: str, tool_input: Dict[str, Any]) -> str:
+    for key in ("command", "file_path", "path", "url", "pattern", "query"):
+        if tool_input.get(key):
+            return f"{tool}: {str(tool_input[key])[:300]}"
+    return f"{tool} {json.dumps(tool_input)[:300]}" if tool_input else tool
+
+
 def build_env(settings: Dict[str, Any], base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = dict(os.environ if base is None else base)
     if settings.get("minimal"):
@@ -183,6 +250,13 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         args = build_args(str(model.get("cliModel") or model.get("id") or ""), settings, session_id, options.get("reasoning"))
     except ClaudeCliError as e:
         raise ProviderError(str(e), status=400) from None
+    approver = options.get("claudeApprover")
+    token = None
+    if callable(approver) and settings.get("askPermission", True) is not False:
+        import secrets
+        token = secrets.token_urlsafe(24)
+        args += approval_args(token)
+        _approval_server.approvers[token] = approver           # type: ignore[union-attr]
     prompt = turn_prompt(context, resuming=bool(session_id))
     kwargs: Dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
     try:
@@ -258,6 +332,8 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         proc.wait(timeout=30)
     finally:
         stop_watch.set()
+        if token and _approval_server is not None:
+            _approval_server.approvers.pop(token, None)
         if proc.poll() is None:
             kill()
     if signal is not None and getattr(signal, "aborted", False):
