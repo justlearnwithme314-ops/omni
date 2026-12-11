@@ -21,6 +21,17 @@ from src.pi.profiles import load_profile  # noqa: E402
 
 
 class TestClaudeCompat(CapCase):
+    def setUp(self):
+        super().setUp()
+        # Claude Code's own plugins in the real ~/.claude/plugins must not leak into these tests
+        import tempfile
+        from unittest import mock
+        from src.pi.caps import claude_compat
+        home = Path(tempfile.mkdtemp(prefix="omni-fake-home-"))
+        patcher = mock.patch.object(claude_compat.Path, "home", return_value=home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def make_plugin(self):
         p = self.agent / "plugins" / "review-kit"
         (p / ".claude-plugin").mkdir(parents=True)
