@@ -102,9 +102,9 @@ BUILTIN_MODELS: List[Dict[str, Any]] = [
     dict(_m("github-copilot", "gpt-5.5", "GPT-5.5 (Copilot)", 272_000, 128_000, 0, 0), wire="responses"),
     dict(_m("github-copilot", "gpt-5.3-codex", "GPT-5.3 Codex (Copilot)", 272_000, 128_000, 0, 0), wire="responses"),
     _m("faux", "faux-1", "Faux (offline test model)", 128_000, 8_192, 0, 0, reasoning=True),
-    _m("claude-cli", "haiku", "Claude Haiku via Claude Code", 200_000, 32_000, 0, 0, reasoning=False),
-    _m("claude-cli", "sonnet", "Claude Sonnet via Claude Code", 200_000, 64_000, 0, 0, reasoning=False),
-    _m("claude-cli", "opus", "Claude Opus via Claude Code", 200_000, 32_000, 0, 0, reasoning=False),
+    _m("claude-cli", "haiku", "Claude Haiku via Claude Code", 200_000, 32_000, 0, 0, reasoning=True),
+    _m("claude-cli", "sonnet", "Claude Sonnet via Claude Code", 200_000, 64_000, 0, 0, reasoning=True),
+    _m("claude-cli", "opus", "Claude Opus via Claude Code", 200_000, 32_000, 0, 0, reasoning=True),
 ]
 
 # Omni aliases (kept compatible with src/providers/router.py MODEL_ALIASES)

@@ -13,14 +13,17 @@ sent to it, and Omni shows Claude Code's answer, with the tools it used shown as
 
     "claudeCli": {
       "path": "C:/Users/me/AppData/Roaming/npm/claude.cmd",   # when `claude` is not on PATH
-      "permissionMode": "default",       # default | acceptEdits | plan | bypassPermissions (Claude Code's own modes)
-      "allowedTools": ["Read", "Grep"],  # passed as --allowedTools
+      "permissionMode": "default",       # default | acceptEdits | plan | auto | dontAsk | bypassPermissions
+      "allowedTools": ["Read", "Bash(git log *)"],   # passed as --allowedTools, one rule each
+      "disallowedTools": ["Bash(rm *)"],             # passed as --disallowedTools
       "appendSystemPrompt": "",          # passed as --append-system-prompt
       "extraArgs": []
     }
 
 With "default", Claude Code refuses tool uses that would need your approval, because nobody can answer its prompt
 in this mode. Allow what you trust with `permissionMode` or `allowedTools`; nothing is allowed by default.
+`/claude-permissions` picks the mode and saves it to settings.json. Omni's thinking level (shift+tab) is passed as
+`--effort`; "off" passes none, so the model's own default applies.
 
 Whether using a Claude subscription this way is within Anthropic's terms is for you to judge: their pages say
 subscription use is for "ordinary use of Claude Code" and prohibit routing third-party traffic against subscription
@@ -37,7 +40,18 @@ from typing import Any, Dict, Iterator, List, Optional
 
 _SESSIONS: Dict[str, str] = {}          # Omni conversation -> Claude Code session id
 _LOCK = threading.Lock()
-PERMISSION_MODES = ("default", "acceptEdits", "plan", "bypassPermissions")
+# Claude Code's --permission-mode values (code.claude.com/docs/en/cli-reference), with what each lets it do on its own
+PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions")
+PERMISSION_HELP = {
+    "default": "reads only; anything needing approval is refused (nobody can approve in this mode)",
+    "acceptEdits": "reads, file edits and common file commands (mkdir, mv, cp ...)",
+    "plan": "reads only, to plan changes without making them",
+    "auto": "everything, with Claude Code's background safety checks reviewing each action",
+    "dontAsk": "reads plus the tools you pre-approved in allowedTools; everything else refused",
+    "bypassPermissions": "everything, without checks - only for an isolated container or VM",
+}
+# Omni's thinking levels -> Claude Code's --effort (low | medium | high | xhigh | max; which apply depends on the model)
+EFFORT = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
 
 
 class ClaudeCliError(Exception):
@@ -47,7 +61,9 @@ class ClaudeCliError(Exception):
 def find_claude(configured: Optional[str] = None) -> Optional[List[str]]:
     """The command that starts `claude`: the configured path, OMNI_CLAUDE_PATH, or `claude` on PATH. A Windows .cmd
     shim (npm install) runs through cmd /c."""
-    for cand in (configured, os.environ.get("OMNI_CLAUDE_PATH"), "claude"):
+    # the native installer puts it in ~/.local/bin, which is only on PATH in terminals opened after installing
+    home_bin = os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe" if os.name == "nt" else "claude")
+    for cand in (configured, os.environ.get("OMNI_CLAUDE_PATH"), "claude", home_bin):
         if not cand:
             continue
         exe = cand if os.path.isfile(cand) else shutil.which(cand)
@@ -58,18 +74,23 @@ def find_claude(configured: Optional[str] = None) -> Optional[List[str]]:
     return None
 
 
-def build_args(model: str, settings: Dict[str, Any], session_id: Optional[str]) -> List[str]:
+def build_args(model: str, settings: Dict[str, Any], session_id: Optional[str], level: Optional[str] = None) -> List[str]:
     args = ["-p", "--output-format", "stream-json", "--verbose"]
     if model:
         args += ["--model", model]
+    if level and level in EFFORT:                      # "off": no flag, so the model's own default applies
+        args += ["--effort", EFFORT[level]]
     mode = str(settings.get("permissionMode") or "")
     if mode:
         if mode not in PERMISSION_MODES:
             raise ClaudeCliError(f"claudeCli.permissionMode must be one of {', '.join(PERMISSION_MODES)}")
         args += ["--permission-mode", mode]
     tools = settings.get("allowedTools")
-    if isinstance(tools, list) and tools:
-        args += ["--allowedTools", ",".join(str(t) for t in tools)]
+    if isinstance(tools, list) and tools:              # one argument per rule, e.g. "Bash(git log *)" "Read"
+        args += ["--allowedTools", *[str(t) for t in tools]]
+    denied = settings.get("disallowedTools")
+    if isinstance(denied, list) and denied:
+        args += ["--disallowedTools", *[str(t) for t in denied]]
     if settings.get("appendSystemPrompt"):
         args += ["--append-system-prompt", str(settings["appendSystemPrompt"])]
     if isinstance(settings.get("extraArgs"), list):
@@ -126,7 +147,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     with _LOCK:
         session_id = _SESSIONS.get(key)
     try:
-        args = build_args(str(model.get("cliModel") or model.get("id") or ""), settings, session_id)
+        args = build_args(str(model.get("cliModel") or model.get("id") or ""), settings, session_id, options.get("reasoning"))
     except ClaudeCliError as e:
         raise ProviderError(str(e), status=400) from None
     prompt = turn_prompt(context, resuming=bool(session_id))

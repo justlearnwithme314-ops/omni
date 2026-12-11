@@ -60,6 +60,8 @@ OMNI_EXTRAS: List[Tuple[str, str, Optional[str]]] = [
     ("capabilities", "Turn modules on/off (todo, memory, subagents, hosts…) and see what each costs in context",
      "<id> [on|off]"),
     ("context", "What fills the context window: system prompt, tools, modules, conversation", None),
+    ("claude-permissions", "Choose what Claude Code (the claude-cli models) may do on its own, saved to settings.json",
+     "[default|acceptEdits|plan|auto|dontAsk|bypassPermissions]"),
     ("tools", "List the tools the model can use right now", None),
     ("retry", "Send your last message again", None),
     ("btw", "Ask a side question about this conversation without adding it to the history", "<question>"),
@@ -726,6 +728,33 @@ class Commands:
         self.port.apply_theme(name)
 
     # ---------------------------------------------------------------------------------------- Oh My Pi extras
+    def cmd_claude_permissions(self, args: str) -> None:
+        from .ai.claude_cli import PERMISSION_HELP, PERMISSION_MODES
+        s = self.s
+        current = str((s.settings.get("claudeCli") or {}).get("permissionMode") or "default")
+        choice = args.strip()
+        if not choice:
+            labels = [("● " if m == current else "  ") + f"{m:<18} {PERMISSION_HELP[m]}" for m in PERMISSION_MODES]
+            idx = self.port.select("Claude Code permission mode (used by the claude-cli models)", labels,
+                                   initial=PERMISSION_MODES.index(current) if current in PERMISSION_MODES else 0)
+            if idx is None:
+                return
+            choice = PERMISSION_MODES[idx]
+        match = next((m for m in PERMISSION_MODES if m.lower() == choice.lower()), None)
+        if match is None:
+            self.port.notify(f"Unknown mode '{choice}'. Choose one of: {', '.join(PERMISSION_MODES)}", "error")
+            return
+        if match == "bypassPermissions" and not args.strip():
+            if not self.port.confirm("Let Claude Code do everything without checks?",
+                                     "bypassPermissions skips all of Claude Code's safety checks. Anthropic recommends it only "
+                                     "inside an isolated container or VM."):
+                self.port.notify("Permission mode unchanged.", "info")
+                return
+        s.settings.set_global("claudeCli.permissionMode", match)
+        self.port.notify(f"Claude Code permission mode: {match} - {PERMISSION_HELP[match]}. Saved to "
+                         f"{Path(s.agent_dir) / 'settings.json'}; "
+                         "it applies from the next message.", "success")
+
     def cmd_context(self, args: str) -> None:
         from .agent import estimate_tokens
         s = self.s

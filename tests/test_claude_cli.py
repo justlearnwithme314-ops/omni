@@ -102,11 +102,33 @@ class TestClaudeCli(Round):
         self.assertTrue(p.endswith("Now: follow up"))
 
     def test_settings_become_claude_code_flags(self):
-        s = self.session_with(permissionMode="acceptEdits", allowedTools=["Read", "Grep"], appendSystemPrompt="Be terse.")
+        s = self.session_with(permissionMode="acceptEdits", allowedTools=["Read", "Bash(git log *)"],
+                              disallowedTools=["Bash(rm *)"], appendSystemPrompt="Be terse.")
         s.prompt("hi")
         args = self.calls()[0]["args"]
-        for flag, value in (("--permission-mode", "acceptEdits"), ("--allowedTools", "Read,Grep"), ("--append-system-prompt", "Be terse.")):
+        for flag, value in (("--permission-mode", "acceptEdits"), ("--append-system-prompt", "Be terse.")):
             self.assertEqual(args[args.index(flag) + 1], value)
+        i = args.index("--allowedTools")
+        self.assertEqual(args[i + 1:i + 3], ["Read", "Bash(git log *)"])                # one argument per rule
+        self.assertEqual(args[args.index("--disallowedTools") + 1], "Bash(rm *)")
+
+    def test_thinking_level_becomes_effort(self):
+        self.assertTrue(all(m["reasoning"] for m in self.session(profile="tcoder").registry.all() if m["provider"] == "claude-cli"))
+        for level, effort in (("high", "high"), ("max", "max"), ("minimal", "low"), ("xhigh", "xhigh")):
+            args = claude_cli.build_args("sonnet", {}, None, level)
+            self.assertEqual(args[args.index("--effort") + 1], effort)
+        self.assertNotIn("--effort", claude_cli.build_args("sonnet", {}, None, "off"))
+        self.assertNotIn("--effort", claude_cli.build_args("sonnet", {}, None, None))
+        s = self.session_with()
+        s.set_thinking_level("high")
+        s.prompt("think hard")
+        args = self.calls()[0]["args"]
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+
+    def test_every_documented_permission_mode_is_accepted(self):
+        for mode in ("default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"):
+            args = claude_cli.build_args("haiku", {"permissionMode": mode}, None)
+            self.assertEqual(args[args.index("--permission-mode") + 1], mode)
 
     def test_errors_are_reported(self):
         s = self.session_with()
@@ -126,18 +148,94 @@ class TestClaudeCli(Round):
         s.settings.get = (lambda orig: (lambda k, d=None: {"path": str(self.fake_dir / "nope.exe")} if k == "claudeCli" else orig(k, d)))(s.settings.get)
         old = os.environ.pop("OMNI_CLAUDE_PATH", None)
         try:
-            with unittest.mock.patch.object(claude_cli.shutil, "which", return_value=None):
+            with unittest.mock.patch.object(claude_cli.shutil, "which", return_value=None), \
+                    unittest.mock.patch.object(claude_cli.os.path, "expanduser", return_value=str(self.fake_dir)):
                 s.prompt("hi")
         finally:
             if old is not None:
                 os.environ["OMNI_CLAUDE_PATH"] = old
         self.assertIn("The claude program was not found", self.assistant(s)["errorMessage"])
 
+    def test_the_native_install_folder_is_found_without_path(self):
+        home = Path(tempfile.mkdtemp(prefix="omni-home-"))
+        exe = home / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude")
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        with unittest.mock.patch.object(claude_cli.shutil, "which", return_value=None), \
+                unittest.mock.patch.object(claude_cli.os.path, "expanduser", return_value=str(home)), \
+                unittest.mock.patch.dict(os.environ, {"OMNI_CLAUDE_PATH": ""}):
+            self.assertEqual(claude_cli.find_claude(), [str(exe)])
+
     def test_windows_shims_run_through_cmd(self):
         if os.name != "nt":
             self.skipTest("Windows only")
         cmd = claude_cli.find_claude(str(self.exe))
         self.assertEqual(cmd[1:], ["/c", str(self.exe)])
+
+
+
+class PickPort:
+    def __init__(self, pick=None, confirm=True):
+        self.pick, self.answer, self.notes, self.selects = pick, confirm, [], []
+
+    def notify(self, text, level="info"):
+        self.notes.append((level, text))
+
+    def select(self, title, options, initial=None):
+        self.selects.append((title, list(options), initial))
+        return self.pick
+
+    def confirm(self, title, message=""):
+        return self.answer
+
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+class TestPermissionCommand(CapCase):
+    def run_cmd(self, s, args="", **port):
+        from src.pi.commands import Commands
+        p = PickPort(**port)
+        Commands(s, p).run("claude-permissions", args)
+        return p
+
+    def saved(self, s):
+        return json.loads((Path(s.agent_dir) / "settings.json").read_text(encoding="utf-8")).get("claudeCli", {}).get("permissionMode")
+
+    def test_picker_saves_the_choice(self):
+        s = self.session(profile="tcoder")
+        p = self.run_cmd(s, pick=1)                                                     # acceptEdits
+        title, options, initial = p.selects[0]
+        self.assertEqual(initial, 0)                                                    # current: default
+        self.assertTrue(options[1].strip().startswith("acceptEdits"))
+        self.assertEqual(self.saved(s), "acceptEdits")
+        self.assertEqual(s.settings.get("claudeCli")["permissionMode"], "acceptEdits")   # in effect at once
+        self.assertEqual(p.notes[-1][0], "success")
+        self.assertTrue(self.run_cmd(s, pick=None).selects[0][1][1].startswith("● acceptEdits"))   # marks the current one
+
+    def test_argument_and_errors(self):
+        s = self.session(profile="tcoder")
+        self.run_cmd(s, "auto")
+        self.assertEqual(self.saved(s), "auto")
+        self.run_cmd(s, "plan")
+        self.assertEqual(self.saved(s), "plan")
+        p = self.run_cmd(s, "yolo")
+        self.assertEqual(p.notes[-1][0], "error")
+        self.assertEqual(self.saved(s), "plan")
+
+    def test_bypass_from_the_picker_asks_first(self):
+        s = self.session(profile="tcoder")
+        self.run_cmd(s, pick=5, confirm=False)
+        self.assertIsNone(self.saved(s) if (Path(s.agent_dir) / "settings.json").exists() else None)
+        self.run_cmd(s, pick=5, confirm=True)
+        self.assertEqual(self.saved(s), "bypassPermissions")
+
+    def test_other_settings_are_kept(self):
+        s = self.session(profile="tcoder")
+        s.settings.set_global("claudeCli", {"path": "C:/x/claude.cmd", "allowedTools": ["Read"]})
+        self.run_cmd(s, "dontAsk")
+        cfg = json.loads((Path(s.agent_dir) / "settings.json").read_text(encoding="utf-8"))["claudeCli"]
+        self.assertEqual(cfg, {"path": "C:/x/claude.cmd", "allowedTools": ["Read"], "permissionMode": "dontAsk"})
 
 
 import unittest.mock  # noqa: E402
