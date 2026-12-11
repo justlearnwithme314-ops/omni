@@ -999,6 +999,21 @@ class AgentSession:
         ind = self.indirect_tools()
         return {n for n in self.active_tool_names if n in ind}
 
+    def _claude_approve(self, tool: str, tool_input: Dict[str, Any]) -> Dict[str, Any]:
+        """Claude Code (claude-cli models) asks to use a tool: ask the user in Omni's window."""
+        from .ai.claude_cli import describe_request
+        allowed = self.__dict__.setdefault("_claude_allowed_tools", set())
+        if tool in allowed:
+            return {"behavior": "allow"}
+        choices = ["Allow once", f"Allow {tool} for the rest of this session", "Deny"]
+        pick = self.ui.ext_select(title=f"Claude Code wants to use {describe_request(tool, tool_input)}", options=choices)
+        if pick == choices[0]:
+            return {"behavior": "allow"}
+        if pick == choices[1]:
+            allowed.add(tool)
+            return {"behavior": "allow"}
+        return {"behavior": "deny", "message": "The user denied this in Omni."}
+
     def _builtin_antigravity(self, model: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """OMP has one Antigravity provider. A model of the pi-antigravity extension's `antigravity` provider runs on
         the built-in `google-antigravity` (OMP's sign-in and request) when you are signed in to it, unless the
@@ -1085,6 +1100,8 @@ class AgentSession:
                     options["projectId"] = self.auth.credential_extra(model["provider"]).get("projectId")
                 elif model.get("api") == "claude-cli":  # Claude Code runs in this session's folder, with its settings
                     options.update({"cwd": self.cwd, "claudeCli": self.settings.get("claudeCli") or {}})
+                    if getattr(self.ui, "has_ui", False):  # its permission questions come to you here
+                        options["claudeApprover"] = self._claude_approve
                 elif model.get("api") in ("openai-codex-responses", "github-copilot"):  # ChatGPT workspace / GHE host
                     extra = self.auth.credential_extra(model["provider"])
                     options.update({k: extra[k] for k in ("accountId", "enterpriseUrl") if extra.get(k)})
