@@ -28,6 +28,7 @@ BUILTIN: List[Tuple[str, str, Optional[str]]] = [
     ("tree", "Navigate session tree (switch branches)", None),
     ("thinking", "Set thinking level", "<level>"),
     ("scoped-models", "Enable/disable models for Ctrl+P cycling", None),
+    ("group_models", "Group models under your own names; /model then shows one row per group", None),
     ("export", "Export session (HTML default, or specify path: .html/.jsonl)", None),
     ("import", "Import a JSONL session, preserving its ID and working directory", None),
     ("share", "Share session (Radius artifact, or a private gist with the pi.dev viewer)", None),
@@ -256,20 +257,34 @@ class Commands:
         # 1) providers - current first, then signed-in, then the rest;  2) that provider's models.  Esc goes back.
         from .ai import oauth
 
+        from .model_groups import GROUP_MARK, ALL_PROVIDERS, load_groups, members
+        show_all = [not load_groups(s) or args.strip() == "--all"]
+
         def _grouped():
             by_p: Dict[str, List[Dict[str, Any]]] = {}
             for m in s.registry.all():
                 by_p.setdefault(m["provider"], []).append(m)
-            return by_p
+            if show_all[0]:
+                return by_p
+            out = {GROUP_MARK + g: members(s, g) for g in load_groups(s)}   # /group_models: one row per group
+            out[ALL_PROVIDERS] = []
+            return out
+
+        def _auth(p: str) -> bool:
+            return p.startswith(GROUP_MARK) or p == ALL_PROVIDERS or s.auth.has_auth(p)
 
         by_provider = _grouped()
-        authed = {p: s.auth.has_auth(p) for p in by_provider}  # once per provider, not per row
+        authed = {p: _auth(p) for p in by_provider}  # once per provider, not per row
         cur = s.model["provider"] if s.model else None
-        providers = sorted(by_provider, key=lambda p: (p != cur, not authed[p], p == "faux", p))
+        providers = sorted(by_provider, key=lambda p: (p == ALL_PROVIDERS, p != cur, not authed[p], p == "faux", p))
         auto_refreshed: set = set()
 
         def provider_label(p: str) -> str:
             n = len(by_provider[p])
+            if p == ALL_PROVIDERS:
+                return "  " + p
+            if p.startswith(GROUP_MARK):
+                return f"{p}   {n} model{'s' if n != 1 else ''} · group"
             o = oauth.PROVIDERS.get(p)
             kind = (f"{o.name}" if o else "") + (" · extension" if o is not None and o.source == "extension" else "")
             state = "signed in" if authed[p] else f"not signed in: /login {p}"
@@ -285,7 +300,14 @@ class Commands:
                 return
             pick_provider = pi
             prov = providers[pi]
-            if authed[prov] and prov != "faux" and prov not in auto_refreshed:
+            if prov == ALL_PROVIDERS:
+                show_all[0] = True
+                by_provider = _grouped()
+                authed = {p: _auth(p) for p in by_provider}
+                providers = sorted(by_provider, key=lambda p: (p != cur, not authed[p], p == "faux", p))
+                pick_provider = providers.index(cur) if cur in providers else 0
+                continue
+            if authed[prov] and prov != "faux" and not prov.startswith(GROUP_MARK) and prov not in auto_refreshed:
                 auto_refreshed.add(prov)
                 try:
                     s.refresh_models(providers=[prov], force=False)
@@ -309,10 +331,76 @@ class Commands:
                 break
             if chosen is not None:
                 break
-        if not authed[chosen["provider"]]:
+        if not s.auth.has_auth(chosen["provider"]):
             self.port.notify(f"{model_key(chosen)} has no credentials yet; run /login {chosen['provider']}.", "warning")
         s.set_model(chosen)
         self.port.notify(f"Model: {model_key(chosen)}", "success")
+
+    def cmd_group_models(self, args: str) -> None:
+        """/group_models [list|show N|create N [p/m ...]|add N p/m ...|remove N p/m ...|rename A B|delete N]"""
+        from .model_groups import load_groups, save_groups, find_group
+        s = self.s
+        g = load_groups(s)
+        parts = args.split()
+        if not parts:   # interactive
+            names = list(g)
+            i = self.port.select("Model groups", [f"{n}   {len(g[n])} models" for n in names] + ["+ new group"])
+            if i is None:
+                return
+            if i == len(names):
+                n = (self.port.input("Group name") or "").strip()
+                if not n:
+                    return
+                g[n] = []
+            else:
+                n = names[i]
+            allm = sorted(f"{m['provider']}/{m['id']}" for m in s.registry.all())
+            while True:
+                j = self.port.select(f"{n}: pick a model to add/remove (● = in group)",
+                                     [("● " if x in g[n] else "  ") + x for x in allm] + ["  done"])
+                if j is None or j == len(allm):
+                    break
+                x = allm[j]
+                g[n].remove(x) if x in g[n] else g[n].append(x)
+            save_groups(g, s)
+            self.port.notify(f"Group {n}: {len(g[n])} models. Pick it in /model or use model group:{n}.", "success")
+            return
+        op, rest = parts[0].lower(), parts[1:]
+        if op == "list":
+            self.port.show("Model groups", [f"{n}: {len(v)} models" for n, v in g.items()] or ["(none) - /group_models create <name> <provider/model> ..."])
+            return
+        name_parts = [p for p in rest if "/" not in p]
+        specs = [p for p in rest if "/" in p]
+        if op == "rename" and len(rest) >= 2:
+            old = find_group(g, rest[0])
+            if not old:
+                return self.port.notify(f"No group {rest[0]}.", "error")
+            g[" ".join(rest[1:])] = g.pop(old)
+            save_groups(g, s)
+            return self.port.notify(f"Renamed {old} -> {' '.join(rest[1:])}.", "success")
+        name = " ".join(name_parts)
+        if not name:
+            return self.port.notify("Usage: /group_models list|show|create|add|remove|rename|delete <name> [provider/model ...]", "warning")
+        key = find_group(g, name)
+        bad = [x for x in specs if not s.registry.find(*x.split("/", 1))]
+        if bad:
+            return self.port.notify("Unknown models: " + ", ".join(bad), "error")
+        if op == "create":
+            g[key or name] = list(dict.fromkeys((g.get(key) or []) + specs))
+        elif not key:
+            return self.port.notify(f"No group {name}.", "error")
+        elif op == "show":
+            return self.port.show(f"Group {key}", g[key] or ["(empty)"])
+        elif op == "add":
+            g[key] = list(dict.fromkeys(g[key] + specs))
+        elif op == "remove":
+            g[key] = [x for x in g[key] if x not in specs]
+        elif op == "delete":
+            g.pop(key)
+        else:
+            return self.port.notify(f"Unknown /group_models action {op}.", "error")
+        save_groups(g, s)
+        self.port.notify(f"Groups saved ({op} {key or name}).", "success")
 
     def cmd_thinking(self, args: str) -> None:
         s = self.s

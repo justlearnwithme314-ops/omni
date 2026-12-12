@@ -83,7 +83,11 @@ def model_roles(session: Any) -> Dict[str, str]:
 
 def resolve_model_choice(session: Any, choice: str) -> Optional[Dict[str, Any]]:
     pattern = model_roles(session).get(choice.strip().lower(), choice.strip())
-    m = session.registry.resolve(pattern)
+    if pattern.lower().startswith("group:"):   # /group_models: next signed-in member of the group
+        from ..model_groups import resolve_group
+        return resolve_group(session, pattern)   # may be a member whose key is cooling down; the request waits
+    else:
+        m = session.registry.resolve(pattern)
     return m if m and session.auth.has_auth(m["provider"]) else None
 
 

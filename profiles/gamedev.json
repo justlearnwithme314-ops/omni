@@ -1,0 +1,15 @@
+{
+  "name": "gamedev",
+  "extends": "pure",
+  "description": "Token-lean game development on claude-cli: core tools, cheap subagents via group:My APIs, todo, context checkpoints, quiet output. Project context files on; MCP, skills and templates off.",
+  "accent": "#e0af68",
+  "tools": "read,bash,edit,write,grep,find,ls",
+  "context_files": true,
+  "capabilities": ["task", "todo", "checkpoint", "context-trim", "quiet-output", "secrets"],
+  "model_roles": {
+    "smol": "group:My APIs",
+    "task": "group:My APIs",
+    "slow": "nvidia/moonshotai/kimi-k3.1-pro"
+  },
+  "prompt_append": "Token budget: keep context small. Delegate bulk reading, searching, boilerplate and asset/data generation to cheap subagents (omni_task or task with model group:My APIs) and work from their summaries. Read only the lines you need; batch independent tool calls; don't re-read files you just edited. Use todo for multi-step work and checkpoint before large refactors. Run omni_command '/compact' when the context grows large."
+}

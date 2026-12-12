@@ -270,7 +270,7 @@ class TestClaudeCli(Round):
         names = [t.name for t in s.claude_bridged_tools()]
         self.assertTrue({"todo", "fetch"} <= set(names))
         self.assertFalse({"read", "bash", "edit", "write", "codemode", "tool_search"} & set(names))
-        off = self.session_with(omniTools=False)
+        off = self.session_with(omniTools=False, controlTools=False)                     # omni_status/command/task off too
         off.prompt("hi")
         self.assertNotIn("--mcp-config", self.calls()[1]["args"])
         some = self.session_with(omniTools=["fetch"])

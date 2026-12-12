@@ -402,3 +402,17 @@ Key CLI entry points: `omni web [--attach]`, `omni ui`, `omni bridge`, `omni plu
 | **Langfuse** | 5/5 (100.0%) | `tracing` + `prompt-registry`, v4 OTLP/HTTP + `child_span` + media + Score Configs, `prompts_registry`, datasets + `llm_judge` + `compare_runs`, multi-tier pricing & interactive HTML waterfall |
 
 Beyond the eight: shell hooks and named agents follow Claude Code's formats, so its hook scripts and `.claude/agents` files can be reused.
+
+## Claude Code live control and model groups
+
+- **Live control (claude-cli backend):** Claude Code gets the `mcp__omni__omni_status`, `omni_command` and `omni_task` tools. Turn them off with `claudeCli.controlTools: false`.
+  - Every command Claude runs is shown in the chat as `⚙ Claude ran …`.
+  - Model and permission-mode changes apply right away through control requests, with no restart. A permission-mode change asks the user first.
+  - `/new`, `/resume`, `/quit`, `/fork`, `/tree`, `/login`, `/logout` and `/clear` are refused.
+  - `/reload`, `/profile` and `/compact` run after the current reply.
+  - Extra folders from `/add-dir` are passed as `--add-dir`.
+- **Resume restores settings:** each conversation records its profile, Claude permission mode, minimal mode and extra folders in an `omni-settings` entry, and restores them on `/resume`. Turn this off with `restoreSettingsOnResume: false`.
+- **Model groups:** `/group_models [list|show|create|add|remove|rename|delete] <name> [provider/model ...]`, or run it with no arguments for the picker.
+  - Groups are stored in `~/.pi/agent/model-groups.json`.
+  - When groups exist, `/model` lists them first, followed by `All providers…`. `/model --all` skips the groups.
+  - `group:<name>` works anywhere a model is chosen (task `model`, roles) and picks the group's signed-in models in turn.

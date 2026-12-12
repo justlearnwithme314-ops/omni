@@ -102,6 +102,7 @@ class InteractiveApp:
         self.initial_messages = initial_messages or []
         self.session = AgentSession(opts, ui=self)
         self.commands = Commands(self.session, self)
+        self.session.command_port = self          # lets Claude Code run commands here (omni_command)
         self.theme_name = os.environ.get("OMNI_PI_THEME") or self.session.settings.get("theme", "omni")
         self.pal = palette_for(self.theme_name)
         self.blocks: List[Block] = []
@@ -1471,6 +1472,15 @@ class InteractiveApp:
         if s.sessions.session_name():
             l1 += fb + fg(p["muted"]) + "  · " + s.sessions.session_name() + RESET
         stats = "  ".join(fb + fg(p["muted"]) + v + RESET for v in self.statuses.values())
+        if s.settings.get("showClaudeUsage", True) is not False:   # Claude plan limits from claude-cli
+            try:
+                from ..ai.claude_cli import usage_summary
+                for name, used, when, st in usage_summary(getattr(s, "agent_dir", None)):
+                    col = p["error"] if st == "rejected" or used >= 0.9 else p["warning"] if used >= 0.7 else p["success"]
+                    stats += fb + fg(p["dim"]) + f"  {name} " + fg(col) + f"{used * 100:.0f}%" + \
+                        (fg(p["dim"]) + f" ↻{when}" if when else "") + RESET
+            except Exception:
+                pass
         line1 = l1 + fb + " " * max(1, W - width(l1) - width(stats) - 1) + stats + fb + " " + RESET
         t = s.totals()
         u = s.context_usage() if s.model else {"percent": None, "tokens": 0, "contextWindow": 0}

@@ -88,7 +88,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 _SESSIONS: Dict[str, str] = {}          # Omni conversation -> Claude Code session id
 _LOCK = threading.Lock()
@@ -203,6 +203,7 @@ class _ApprovalServer:
         import http.server
         self.approvers: Dict[str, Any] = {}
         self.bridges: Dict[str, Any] = {}
+        self.controls: Dict[str, Any] = {}     # token -> the session's control handler (omni_* tools)
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -223,7 +224,13 @@ class _ApprovalServer:
                     body = {}
                 path = self.path.split("?")[0].rstrip("/")
                 answer: Any
-                if path.endswith("/tools"):
+                if path.endswith("/control"):
+                    fn = self._find(outer.controls)
+                    try:
+                        answer = fn(body) if fn is not None else {"text": "Omni control is not enabled for this run.", "isError": True}
+                    except Exception as e:  # never leave Claude Code waiting
+                        answer = {"text": f"Omni control failed: {type(e).__name__}: {e}", "isError": True}
+                elif path.endswith("/tools"):
                     bridge = self._find(outer.bridges)
                     try:
                         answer = {"tools": bridge.list() if bridge is not None else []}
@@ -265,12 +272,13 @@ class _ApprovalServer:
         if token:
             self.approvers.pop(token, None)
             self.bridges.pop(token, None)
+            self.controls.pop(token, None)
 
 
 _approval_server: Optional[_ApprovalServer] = None
 
 
-def approval_args(token: str, ask: bool = True) -> List[str]:
+def approval_args(token: str, ask: bool = True, control: bool = False) -> List[str]:
     """The flags that connect Claude Code to Omni: our MCP server (Omni's tools, and the `approve` tool) plus, when
     the user is asked, --permission-prompt-tool."""
     global _approval_server
@@ -281,7 +289,8 @@ def approval_args(token: str, ask: bool = True) -> List[str]:
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_approval_mcp.py")
     import sys
     cfg = {"mcpServers": {"omni": {"command": sys.executable, "args": [script],
-                                   "env": {"OMNI_APPROVAL_URL": url, "OMNI_APPROVAL_TOKEN": token}}}}
+                                   "env": {"OMNI_APPROVAL_URL": url, "OMNI_APPROVAL_TOKEN": token,
+                                           **({"OMNI_CONTROL": "1"} if control else {})}}}}
     args = ["--mcp-config", json.dumps(cfg)]
     if ask:
         args += ["--permission-prompt-tool", "mcp__omni__approve", "--permission-prompts", "host"]
@@ -475,6 +484,9 @@ class _Live:
         self.used = time.time()
         self.busy = threading.Lock()
         self.closed = False
+        self.hot: Dict[str, str] = {}                 # model / permission mode the program runs with now
+        self._wlock = threading.Lock()
+        self._pending: Dict[str, Any] = {}
         self._stderr: "collections.deque[str]" = collections.deque(maxlen=200)
         self._reader = threading.Thread(target=self._drain, daemon=True, name="omni-claude-cli-stderr")
         self._reader.start()
@@ -489,6 +501,32 @@ class _Live:
     def stderr_text(self) -> str:
         self._reader.join(2)
         return "".join(self._stderr)
+
+    def send_control(self, request: Dict[str, Any], wait: float = 0.0) -> Optional[Dict[str, Any]]:
+        """Claude Code's stream-json control protocol (set_model, set_permission_mode ...). The reply is read by the
+        running turn's stdout loop; with wait=0 (no turn running) it is consumed later and ignored."""
+        rid = "omni-" + secrets.token_hex(6)
+        ev = threading.Event()
+        self._pending[rid] = [ev, None]
+        try:
+            with self._wlock:
+                self.proc.stdin.write(json.dumps({"type": "control_request", "request_id": rid, "request": request}) + "\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError) as e:
+            self._pending.pop(rid, None)
+            return {"subtype": "error", "error": f"claude is not running: {e}"}
+        if wait <= 0:
+            return None
+        ev.wait(wait)
+        slot = self._pending.pop(rid, [None, None])
+        return slot[1]
+
+    def resolve(self, ev: Dict[str, Any]) -> None:
+        resp = ev.get("response") or {}
+        slot = self._pending.get(str(resp.get("request_id") or ""))
+        if slot is not None:
+            slot[1] = resp
+            slot[0].set()
 
     def alive(self) -> bool:
         return not self.closed and self.proc.poll() is None
@@ -523,6 +561,47 @@ class _Live:
                 os.remove(f)
             except OSError:
                 pass
+
+
+def _hot_fields(base: List[str]) -> Dict[str, str]:
+    out = {}
+    for flag, k in (("--model", "model"), ("--permission-mode", "mode")):
+        if flag in base and base.index(flag) + 1 < len(base):
+            out[k] = base[base.index(flag) + 1]
+    return out
+
+
+def _without_hot(base: List[str]) -> List[str]:
+    out, skip = [], False
+    for a in base:
+        if skip:
+            skip = False
+            continue
+        if a in ("--model", "--permission-mode"):
+            skip = True
+            continue
+        out.append(a)
+    return out
+
+
+def apply_live(key: str, model: Optional[str] = None, mode: Optional[str] = None, wait: float = 5.0) -> str:
+    """Switch the running claude of conversation `key` to another model / permission mode right now (mid-turn)."""
+    live = _LIVE.get(key)
+    if live is None or not live.alive():
+        return "applies from the next message"
+    notes = []
+    for k, sub, val in (("model", "set_model", model), ("mode", "set_permission_mode", mode)):
+        if not val:
+            continue
+        r = live.send_control({"subtype": sub, k: val}, wait=wait)
+        if r is None:
+            notes.append(f"{sub}: sent (no reply yet)")
+        elif r.get("subtype") == "success":
+            live.hot[k] = val
+            notes.append(f"{sub}: applied now")
+        else:
+            notes.append(f"{sub}: refused ({r.get('error') or r}); applies from the next message")
+    return "; ".join(notes) or "nothing to apply"
 
 
 _LIVE: Dict[str, _Live] = {}                    # Omni conversation -> its kept-open claude
@@ -567,11 +646,15 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         base = build_args(str(model.get("cliModel") or model.get("id") or ""), settings, None, options.get("reasoning"))
     except ClaudeCliError as e:
         raise ProviderError(str(e), status=400) from None
+    for d in options.get("addDirs") or []:            # /add-dir folders (restart keeps the conversation via --resume)
+        base += ["--add-dir", str(d)]
     if settings.get("partialMessages", True) is not False:
-        base += ["--include-partial-messages"]          # text as it is written, not a whole message at a time
+        base += ["--include-partial-messages"]
+    hot = _hot_fields(base)          # text as it is written, not a whole message at a time
     approver = options.get("claudeApprover")
     ask = callable(approver) and settings.get("askPermission", True) is not False
     bridge = options.get("claudeTools")                # Omni's own tools, offered to Claude Code as mcp__omni__*
+    control = options.get("claudeControl") if settings.get("controlTools", True) is not False else None
     try:
         bridged = tuple(bridge.names()) if bridge is not None else ()
     except Exception:
@@ -581,7 +664,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     env = build_env(settings)
     # anything that changes how claude was started means a fresh program (resuming the same Claude Code session);
     # Claude Code reads the MCP tool list once, so a different set of Omni tools (profile switch) restarts it too
-    sig = (tuple(cmd), tuple(base), cwd, ask, bridged, json.dumps({k: v for k, v in env.items() if os.environ.get(k) != v},
+    sig = (tuple(cmd), tuple(_without_hot(base)), cwd, ask, bridged, control is not None, json.dumps({k: v for k, v in env.items() if os.environ.get(k) != v},
                                                                   sort_keys=True))
     # the profile's instructions (APPEND_SYSTEM.md, prompt_append, capability notes) go after Claude Code's own
     # prompt, together with claudeCli.appendSystemPrompt, through a file (multi-line text does not survive cmd.exe).
@@ -613,6 +696,11 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
             lv.close()
         if live is not None and not live.busy.acquire(blocking=False):
             raise ProviderError("Claude Code is still answering the previous message in this conversation.", status=409)
+    if live is not None and live.hot != hot:           # model / permission mode: switched in place, no restart
+        for k, sub in (("model", "set_model"), ("mode", "set_permission_mode")):
+            if hot.get(k) != live.hot.get(k) and hot.get(k):
+                live.send_control({"subtype": sub, k: hot[k]})
+        live.hot = dict(hot)
     reused = live is not None
     session_id = None if reused else recall_session(agent_dir, key, cwd)
     if live is None:
@@ -627,9 +715,11 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         if session_id:
             args += ["--resume", session_id]
         token = None
-        if ask or bridge is not None:
+        if ask or bridge is not None or control is not None:
             token = secrets.token_urlsafe(24)
-            args += approval_args(token, ask=ask)
+            args += approval_args(token, ask=ask, control=control is not None)
+            if control is not None:
+                _approval_server.controls[token] = control         # type: ignore[union-attr]
             if ask:
                 _approval_server.approvers[token] = approver       # type: ignore[union-attr]
             if bridge is not None:
@@ -649,6 +739,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                     pass
             raise ProviderError(f"could not start claude: {e}", status=400) from None
         live = _Live(proc, sig, token, files)
+        live.hot = dict(hot)
         live.busy.acquire()
         if persistent:
             with _LOCK:
@@ -658,6 +749,8 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
             _approval_server.approvers[live.token] = approver
         if bridge is not None:
             _approval_server.bridges[live.token] = bridge
+        if control is not None:
+            _approval_server.controls[live.token] = control
     proc = live.proc
     prompt = turn_prompt(context, resuming=reused or bool(session_id))
     images = turn_images(context)
@@ -698,7 +791,15 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 ev = json.loads(line)
             except ValueError:
                 continue
+            if ev.get("type") == "control_response":   # answers to our control requests, not part of the turn
+                live.resolve(ev)
+                continue
+            if ev.get("type") == "control_request":    # nothing to ask us here; say so instead of leaving it waiting
+                continue
             t = ev.get("type")
+            if t == "rate_limit_event":                 # plan limits (5-hour / 7-day) for Omni's status bar
+                record_rate_limit(ev.get("rate_limit_info") or {}, options.get("agentDir"))
+                continue
             if t == "system" and ev.get("session_id"):
                 remember_session(agent_dir, key, str(ev["session_id"]), cwd)
             elif t == "stream_event":
@@ -869,3 +970,48 @@ def forget_sessions() -> None:
     close_all()
     with _LOCK:
         _SESSIONS.clear()
+
+
+# -- Claude plan usage (rate_limit_event), shown in the TUI footer ------------------------------------------------
+RATE_LIMIT: Dict[str, Any] = {}
+
+
+def _usage_file(agent_dir: Any = None) -> Path:
+    return Path(agent_dir or (Path.home() / ".pi" / "agent")) / "claude-usage.json"
+
+
+def record_rate_limit(info: Dict[str, Any], agent_dir: Any = None) -> None:
+    if not isinstance(info, dict) or not info:
+        return
+    RATE_LIMIT.clear()
+    RATE_LIMIT.update(info, seenAt=time.time())
+    try:
+        _usage_file(agent_dir).write_text(json.dumps(RATE_LIMIT), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def usage_summary(agent_dir: Any = None, now: Optional[float] = None) -> List[Tuple[str, float, str, str]]:
+    """[(window label, used 0..1, resets text, status)] from the last rate_limit_event (or the saved one)."""
+    info = RATE_LIMIT
+    if not info:
+        try:
+            info = json.loads(_usage_file(agent_dir).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+    now = now or time.time()
+    names = {"five_hour": "5h", "seven_day": "7d", "seven_day_opus": "7d opus", "seven_day_sonnet": "7d sonnet"}
+    out = []
+    wins = info.get("unifiedWindows") or {}
+    if not wins and info.get("rateLimitType"):
+        wins = {info["rateLimitType"]: {"utilization": info.get("utilization"), "resetsAt": info.get("resetsAt"), "status": info.get("status")}}
+    for key, w in wins.items():
+        if not isinstance(w, dict):
+            continue
+        at = float(w.get("resetsAt") or 0)
+        used = float(w.get("utilization") or 0) if at > now or not at else 0.0      # window already reset
+        left = max(0, int(at - now))
+        when = "" if not at or left == 0 else (f"{left // 3600}h{left % 3600 // 60:02d}m" if left < 86400
+                                               else time.strftime("%a %H:%M", time.localtime(at)))
+        out.append((names.get(key, key), used, when, str(w.get("status") or "")))
+    return out

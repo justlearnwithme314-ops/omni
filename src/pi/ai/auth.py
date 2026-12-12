@@ -157,16 +157,29 @@ class AuthStorage:
             pass
         return "env" if any(os.environ.get(e) for e in PROVIDERS.get(provider, {}).get("env", [])) else "none"
 
-    def block_keyring_key(self, provider: str, seconds: float, reason: str) -> None:
+    def block_keyring_key(self, provider: str, seconds: float, reason: str) -> int:
+        """Cool down the key in use; returns how many of this provider's keys are still usable (0 = none left)."""
         kr = self._omni_keyring()
         if kr is None:
-            return
+            return 0
         try:
             keys = kr.get_active_unblocked_keys(provider)
             if keys:
                 kr.block_key(provider, str(keys[0]["key_id"]), cooldown_seconds=seconds, reason=reason)
+            return len(kr.get_active_unblocked_keys(provider))
         except Exception:
-            pass
+            return 0
+
+    def keyring_wait_seconds(self, provider: str) -> Optional[float]:
+        """Seconds until this provider's first cooling-down keyring key is usable again (None = no keys there)."""
+        kr = self._omni_keyring()
+        if kr is None:
+            return None
+        try:
+            ends = [float(k.get("cooldown_until") or 0) for k in kr.list_keys(provider) if k.get("is_active")]
+        except Exception:
+            return None
+        return max(0.0, min(ends) - time.time()) if ends else None
 
     # -- resolution ------------------------------------------------------------------------------------
     def _oauth_api_key(self, provider: str, token: str) -> str:

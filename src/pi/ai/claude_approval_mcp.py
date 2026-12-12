@@ -77,6 +77,33 @@ def call_omni_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     return {"content": content or [{"type": "text", "text": "(no output)"}], "isError": bool(r.get("isError"))}
 
 
+CONTROL_TOOLS = [
+    {"name": "omni_status", "description": "Omni settings for this chat: model, thinking, permission mode, profile, folders.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "omni_command", "description": "Run an Omni slash command in this chat, with its arguments (e.g. '/model opus', "
+     "'/thinking high', '/claude-permissions acceptEdits', '/add-dir D:/x', '/group_models list'). Shown to the user.",
+     "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
+    {"name": "omni_task", "description": "Run an Omni subagent on any Omni model (id, role or group:<name>), e.g. a cheap "
+     "model for bulk reading. Returns its final report.",
+     "inputSchema": {"type": "object", "properties": {"prompt": {"type": "string"}, "model": {"type": "string", "description": "role (smol, slow...), provider/model, or group:<name> from /group_models; cheap models save tokens"},
+                     "read_only": {"type": "boolean"}, "description": {"type": "string"}}, "required": ["prompt"]}},
+]
+
+
+def control_tools() -> List[Dict[str, Any]]:
+    return CONTROL_TOOLS if os.environ.get("OMNI_CONTROL") == "1" else []
+
+
+def call_control(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        r = _post("/control", {"action": name[5:], **arguments}, 60 * 60)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return {"content": [{"type": "text", "text": f"Could not reach Omni: {e}"}], "isError": True}
+    if not isinstance(r, dict) or "text" not in r:        # an Omni started before this tool existed
+        return {"content": [{"type": "text", "text": "This Omni is too old for this tool; restart Omni."}], "isError": True}
+    return {"content": [{"type": "text", "text": str(r.get("text") or "(done)")}], "isError": bool(r.get("isError"))}
+
+
 def handle(msg: Dict[str, Any]) -> Any:
     method, mid = msg.get("method"), msg.get("id")
     if mid is None:                                   # notifications (initialized, cancelled ...) need no answer
@@ -86,12 +113,16 @@ def handle(msg: Dict[str, Any]) -> Any:
         result: Any = {"protocolVersion": version, "capabilities": {"tools": {}},
                        "serverInfo": {"name": "omni", "version": "1.1"}}
     elif method == "tools/list":
-        result = {"tools": [TOOL] + omni_tools()}
+        ot = omni_tools()
+        ct = [t for t in control_tools() if not (t["name"] == "omni_task" and any(o.get("name") == "task" for o in ot))]
+        result = {"tools": [TOOL] + ct + ot}
     elif method == "tools/call":
         params = msg.get("params") or {}
         if params.get("name") == "approve":
             answer = ask_omni(params.get("arguments") or {})
             result = {"content": [{"type": "text", "text": json.dumps(answer)}]}
+        elif params.get("name") in ("omni_status", "omni_command", "omni_task") and control_tools():
+            result = call_control(str(params["name"]), params.get("arguments") if isinstance(params.get("arguments"), dict) else {})
         elif params.get("name"):
             args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             result = call_omni_tool(str(params["name"]), args)

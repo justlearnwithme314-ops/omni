@@ -137,6 +137,9 @@ def resolve_role(
     if not spec or not str(spec).strip():
         return None
     head, thinking = _split_thinking(str(spec))
+    if head.lower().startswith("group:"):   # /group_models: next member of the group
+        from .model_groups import resolve_group
+        return resolve_group(session, head)
     roles = list_roles(session)
     is_at = head.startswith("@")
     role_key = head[1:].strip().lower() if is_at else head.strip().lower()

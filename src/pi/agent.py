@@ -207,6 +207,92 @@ class _ClaudeToolBridge:
                                nested=self.s.signal is None)
         return {"content": msg.get("content") or [], "isError": bool(msg.get("isError"))}
 
+class _CapturePort:
+    """Wraps the window for commands Claude Code runs: everything still shows to the user, and the text comes back."""
+
+    def __init__(self, port: Any):
+        self._p, self.lines = port, []
+
+    def notify(self, text: str, level: str = "info") -> None:
+        self.lines.append(str(text))
+        self._p.notify(text, level)
+
+    def show(self, title: str, lines: Any) -> Any:
+        self.lines.append(f"{title}:\n" + "\n".join(str(x) for x in (lines or [])))
+        return self._p.show(title, lines)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._p, name)
+
+
+class _ClaudeControl:
+    """omni_status / omni_command / omni_task for Claude Code (claude-cli), called from the approval server's thread."""
+    REFUSED = {"new", "resume", "quit", "exit", "fork", "tree", "login", "logout", "clear"}
+    AFTER_TURN = {"reload", "profile", "compact"}
+
+    def __init__(self, session: "AgentSession"):
+        self.s = session
+
+    def __call__(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(body.get("action") or "")
+        if action == "status":
+            return {"text": self.s.claude_status_text()}
+        if action == "task":
+            from .caps.task import _tools as _task_tools
+            import uuid as _uuid
+            tools = _task_tools(self.s)
+            args = {k: body[k] for k in ("prompt", "model", "read_only", "description") if body.get(k) not in (None, "")}
+            msg = self.s._run_tool({"id": f"claude-{_uuid.uuid4().hex[:12]}", "name": "task", "arguments": args}, tools,
+                                   nested=self.s.signal is None)
+            text = "\n".join(str(b.get("text") or "") for b in (msg.get("content") or []) if isinstance(b, dict))
+            return {"text": text or "(no output)", "isError": bool(msg.get("isError"))}
+        if action == "command":
+            return self.command(str(body.get("command") or "").strip())
+        return {"text": f"unknown action {action}", "isError": True}
+
+    def command(self, text: str) -> Dict[str, Any]:
+        s = self.s
+        port = getattr(s, "command_port", None)
+        if port is None:
+            return {"text": "Omni commands need the Omni window.", "isError": True}
+        if not text.startswith("/"):
+            text = "/" + text
+        name, _, args = text[1:].partition(" ")
+        name, args = name.strip().lower(), args.strip()
+        if name in self.REFUSED:
+            return {"text": f"/{name} would end or replace this conversation; ask the user to run it.", "isError": True}
+        if name == "claude-permissions" or "permissionmode" in text.lower().replace("-", "").replace(" ", ""):
+            ok = s._claude_approve("Omni: change permission mode", {"command": text}) if getattr(s.ui, "has_ui", False) else {}
+            if (ok or {}).get("behavior") != "allow":
+                return {"text": "denied by user", "isError": True}
+        port.notify(f"⚙ Claude ran {text}", "info")
+        from .commands import Commands
+        if name in self.AFTER_TURN:
+            def later() -> None:
+                for _ in range(7200):
+                    if s.signal is None:
+                        break
+                    time.sleep(0.5)
+                time.sleep(0.5)
+                Commands(s, port).run(name, args)
+            threading.Thread(target=later, daemon=True, name="omni-claude-after-turn").start()
+            return {"text": f"/{name} queued: it runs right after this reply ends."}
+        cap = _CapturePort(port)
+        if not Commands(s, cap).run(name, args):
+            return {"text": f"Unknown command /{name}.", "isError": True}
+        out = "\n".join(cap.lines) or "(done)"
+        if s.model.get("api") == "claude-cli":          # model / permission mode switch in place, right now
+            from .ai.claude_cli import apply_live
+            cc = s.settings.get("claudeCli") or {}
+            if name in ("model", "claude-permissions"):
+                out += "\n" + apply_live(str(s.sessions.session_id),
+                                         model=str(s.model.get("cliModel") or s.model.get("id")) if name == "model" else None,
+                                         mode=str(cc.get("permissionMode") or "") if name == "claude-permissions" else None)
+        elif name == "model":
+            out += "\nThis chat moves to that model from the next message."
+        return {"text": out}
+
+
 class AgentSession:
     def __init__(self, opts: SessionOptions, ui: Any = None):
         self.opts = opts
@@ -1131,6 +1217,16 @@ class AgentSession:
             m = self.registry.resolve(str(name))
             if m is not None and model_key(m) not in skip and self.auth.get_api_key(m["provider"]):
                 return m
+        if self.settings.get("groupFallback", True) is not False:   # then the other models of its /group_models groups
+            from .model_groups import load_groups, members
+            for g in load_groups(self):
+                ms = members(self, g)
+                if model_key(failed) not in {model_key(m) for m in ms}:
+                    continue
+                ms.sort(key=lambda m: m["provider"] == failed["provider"])   # other providers first: fresh quota
+                for m in ms:
+                    if model_key(m) not in skip and self.auth.get_api_key(m["provider"]):
+                        return m
         return None
 
     def _request_assistant(self) -> Optional[Dict[str, Any]]:
@@ -1167,6 +1263,25 @@ class AgentSession:
         roster_reloaded = False
         while True:
             api_key = self.auth.get_api_key(model["provider"])
+            if not api_key and tried_fallbacks is not None and not self.signal.aborted:   # every key cooling down
+                nxt = self._next_fallback(model, tried_fallbacks)
+                if nxt is not None:
+                    tried_fallbacks.append(model_key(model))
+                    self._notify({"type": "notice", "level": "warning",
+                                  "message": f"{model_key(model)} has no usable key left; continuing with {model_key(nxt)}"})
+                    model, attempt = nxt, 0
+                    level = clamp_thinking(model, level)
+                    continue
+            wait = self.auth.keyring_wait_seconds(model["provider"]) if not api_key else None
+            key_waits = locals().get("key_waits", 0)
+            if wait is not None and key_waits < 3 and wait <= float(self.settings.get("keyWaitMaxSeconds", 90)) and not self.signal.aborted:
+                key_waits += 1
+                self._notify({"type": "notice", "level": "warning",   # all keys (and fallbacks) cooling down: wait for the first
+                              "message": f"All {model['provider']} keys are rate-limited; waiting {wait:.0f}s for the first one"})
+                end = time.time() + wait + 1
+                while time.time() < end and not self.signal.aborted:
+                    time.sleep(0.2)
+                continue
             if not api_key:
                 err = self._error_message(f"No API key found for {model['provider']}. Use /login or set the provider's API key.")
                 self._append_message(err)
@@ -1183,7 +1298,9 @@ class AgentSession:
                 elif model.get("api") == "claude-cli":  # Claude Code runs in this session's folder, with its settings
                     options.update({"cwd": self.cwd, "claudeCli": self.settings.get("claudeCli") or {},
                                     "sessionKey": self.sessions.session_id, "agentDir": str(self.agent_dir),
-                                    "claudeTools": _ClaudeToolBridge(self), "claudeAppendPrompt": self.claude_prompt_append()})
+                                    "claudeTools": _ClaudeToolBridge(self), "claudeAppendPrompt": self.claude_prompt_append(),
+                                    "claudeControl": _ClaudeControl(self), "addDirs": list(getattr(self, "_extra_dirs", []) or [])})
+                    self._record_claude_settings()
                     if getattr(self.ui, "has_ui", False):  # its permission questions come to you here
                         options["claudeApprover"] = self._claude_approve
                 elif model.get("api") in ("openai-codex-responses", "github-copilot"):  # ChatGPT workspace / GHE host
@@ -1225,8 +1342,16 @@ class AgentSession:
                 self.sessions.append_message(partial)
                 return partial
             except ProviderError as e:
-                if e.status in (429, 401, 402, 403) and self.auth.key_source(model["provider"]) == "keyring":
-                    self.auth.block_keyring_key(model["provider"], 3600 if e.status == 402 else 60, f"http_{e.status}")
+                upstream = "upstream" in str(e).lower()   # the model's host is overloaded, not this key: don't bench keys
+                if e.status in (429, 401, 402, 403) and not upstream and self.auth.key_source(model["provider"]) == "keyring":
+                    # key fallback: cool this key down (long when its quota is spent) and go straight to the next key
+                    msg = str(e).lower()
+                    spent = e.status in (401, 402, 403) or any(w in msg for w in ("quota", "resource_exhausted", "exceeded", "billing", "credits"))
+                    left = self.auth.block_keyring_key(model["provider"], 3600 if spent else 60, f"http_{e.status}")
+                    if left > 0 and not partial["content"] and not self.signal.aborted:
+                        self._notify({"type": "notice", "level": "warning",
+                                      "message": f"{model['provider']} key hit its limit ({e.status}); switching to the next key ({left} left)"})
+                        continue
                 if attempt < max_retries and (e.transient or e.status == 429) and not getattr(e, "retried", False)                         and not self.signal.aborted and not partial["content"]:
                     attempt += 1
                     delay = min(float(retry.get("baseDelayMs", 2000)) * (2 ** (attempt - 1)) / 1000,
@@ -1705,6 +1830,8 @@ class AgentSession:
                 self.model = m
         if ctx.get("thinkingLevel"):
             self.thinking_level = clamp_thinking(self.model, ctx["thinkingLevel"])
+        if reason == "resume":
+            self._restore_claude_settings()
         self.emit("session_start", {"reason": reason})
         if reason in ("new", "resume"):
             self.emit("session_switch", {"reason": reason}, to_ui=False)
@@ -1849,6 +1976,50 @@ class AgentSession:
                 or self.settings.get("defaultThinkingLevel", "medium")
             )
             self.thinking_level = clamp_thinking(fallback, level)
+
+    def _claude_settings_snapshot(self) -> Dict[str, Any]:
+        cc = self.settings.get("claudeCli") or {}
+        return {"profile": (self.profile or {}).get("name"), "permissionMode": cc.get("permissionMode"),
+                "minimal": cc.get("minimal"), "addDirs": list(getattr(self, "_extra_dirs", []) or [])}
+
+    def _record_claude_settings(self) -> None:
+        """Remember this conversation's profile / Claude Code settings, so resuming it brings them back."""
+        snap = self._claude_settings_snapshot()
+        last = None
+        for e in reversed(self.sessions.get_branch()):
+            if e.get("type") == "custom" and e.get("customType") == "omni-settings":
+                last = e.get("data")
+                break
+        if last != snap:
+            self.sessions.append_custom("omni-settings", snap)
+
+    def _restore_claude_settings(self) -> None:
+        if self.settings.get("restoreSettingsOnResume", True) is False:
+            return
+        snap = next((e.get("data") for e in reversed(self.sessions.get_branch())
+                     if e.get("type") == "custom" and e.get("customType") == "omni-settings"), None)
+        if not isinstance(snap, dict):
+            return
+        cc = self.settings.get("claudeCli") or {}
+        for k in ("permissionMode", "minimal"):
+            if snap.get(k) is not None and cc.get(k) != snap.get(k):
+                self.settings.set_global(f"claudeCli.{k}", snap[k])
+        self._extra_dirs = [d for d in snap.get("addDirs") or [] if os.path.isdir(d)]
+        if snap.get("profile") and snap["profile"] != (self.profile or {}).get("name"):
+            try:
+                self.switch_profile(snap["profile"])
+            except Exception:
+                pass
+
+    def claude_status_text(self) -> str:
+        m, snap = self.model or {}, self._claude_settings_snapshot()
+        names = [t.name for t in self.claude_bridged_tools()] if m.get("api") == "claude-cli" else []
+        return (f"model: {m.get('provider')}/{m.get('id')}\nthinking: {self.thinking_level}\n"
+                f"permission mode: {snap['permissionMode'] or 'default'}\nminimal: {bool(snap['minimal'])}\n"
+                f"profile: {snap['profile']}\ncwd: {self.cwd}\nextra dirs: {', '.join(snap['addDirs']) or '-'}\n"
+                f"bridged Omni tools: {', '.join(names) or '-'}\n"
+                "Live now: model, permission mode. From the next message: thinking, tools, minimal, folders. "
+                "After this reply: profile, reload, compact.")
 
     def switch_profile(self, name: str) -> None:
         """Apply another profile in place (tools, hosts, gate, prompt) and reload resources."""
