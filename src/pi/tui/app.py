@@ -909,6 +909,8 @@ class InteractiveApp:
             self.show_thinking = not self.show_thinking
         elif n == "ctrl+x":
             self.in_worker(lambda: self.commands.run("copy", ""))
+        elif n == "ctrl+v":                              # app.clipboard.pasteImage: text, an image or copied files
+            self.paste_clipboard()
         elif n == "alt+up":
             items = s.dequeue_all()
             if items:
@@ -1067,6 +1069,57 @@ class InteractiveApp:
         ed.replace_token(self.ac_start, it["insert"])
         self.ac_items = []
 
+    # ----------------------------------------------------------------------------------------- paste
+    def paste_clipboard(self) -> None:
+        """Ctrl+V or /paste: text goes into the editor; an image (or copied image files) becomes an [image #N] tag that
+        is attached when the message is sent; other copied files are inserted as paths."""
+        from . import clipboard
+
+        def work() -> None:
+            try:
+                clip = clipboard.read()
+            except Exception as e:
+                self.notify(f"clipboard: {type(e).__name__}: {e}", "error")
+                return
+            self.post(lambda: self._apply_clip(clip))
+        threading.Thread(target=work, name="pi-clipboard", daemon=True).start()
+
+    def _apply_clip(self, clip: Any) -> None:
+        from .clipboard import IMAGE_EXTS
+        if not clip:
+            self.notify("clipboard is empty (or holds something other than text, an image or files)", "warning")
+            return
+        kind, data = clip
+        if kind == "text":
+            self.editor.insert(data.replace("\r\n", "\n").replace("\r", "\n"))
+        elif kind == "image":
+            self.editor.insert(self._add_clip_image(data, "image/png") + " ")
+            self.notify(f"image attached ({len(data) // 1024} KB) - it is sent with this message", "info")
+        else:
+            parts = []
+            for f in data:
+                mime = IMAGE_EXTS.get(Path(f).suffix.lower())
+                if mime and os.path.isfile(f) and os.path.getsize(f) < 20 * 1024 * 1024:
+                    parts.append(self._add_clip_image(Path(f).read_bytes(), mime))
+                else:
+                    parts.append(f'"{f}"' if " " in f else f)
+            self.editor.insert(" ".join(parts) + " ")
+        self.update_completions()
+        self.dirty = True
+
+    def _add_clip_image(self, data: bytes, mime: str) -> str:
+        imgs = self.__dict__.setdefault("clip_images", {})
+        n = max(imgs, default=0) + 1
+        imgs[n] = (data, mime)
+        return f"[image #{n}]"
+
+    def take_clip_images(self, text: str) -> List[Dict[str, Any]]:
+        """Pasted images whose [image #N] tag is still in the message; all pending pastes are dropped afterwards."""
+        import base64
+        imgs = self.__dict__.pop("clip_images", {}) or {}
+        return [{"type": "image", "data": base64.b64encode(d).decode(), "mimeType": m}
+                for n, (d, m) in sorted(imgs.items()) if f"[image #{n}]" in text]
+
     # ---------------------------------------------------------------------------------------- submit
     def expand_mentions(self, text: str) -> Tuple[str, List[Dict[str, Any]]]:
         """`@path` mentions: text files are inlined as <file> blocks (like Pi's @file), images attached."""
@@ -1142,10 +1195,15 @@ class InteractiveApp:
             unique = len(res.candidates) == 1 and not res.explicit
             stripped = text = cs.prompt_text(res.entry, res.args, unique=unique)
         if self.working:
+            if any(f"[image #{n}]" in text for n in getattr(self, "clip_images", {})):
+                self.editor.set_text(text)
+                self.notify("pasted images can't steer a running turn - send after it finishes (Esc stops it)", "warning")
+                return
             s.steer(stripped)
             self.toast = ("message will steer the current run", "info", time.time() + 2)
             return
         body, images = self.expand_mentions(text)
+        images = images + self.take_clip_images(text)
         self.in_worker(lambda: s.prompt(body, images or None), name="pi-agent")
 
     # =============================================================================== dialog handling

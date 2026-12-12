@@ -35,6 +35,7 @@ BUILTIN: List[Tuple[str, str, Optional[str]]] = [
     ("mcp", "Inspect MCP servers: status, tools, sign in, reconnect, exposure, enable/disable", "<login|logout|reconnect> <server>"),
     ("bug", "Report a bug", "<description>"),
     ("copy", "Copy last agent message to clipboard", None),
+    ("paste", "Paste the clipboard (text, an image, or copied files) into the editor - same as Ctrl+V", None),
     ("name", "Set session display name", None),
     ("session", "Show session info and stats", None),
     ("changelog", "Show changelog entries", None),
@@ -247,6 +248,13 @@ class Commands:
             return True
         fn(args.strip())
         return True
+
+    def cmd_paste(self, args: str) -> None:
+        paste = getattr(self.port, "paste_clipboard", None)
+        if paste is None:
+            self.port.notify("/paste needs the interactive terminal", "warning")
+        else:
+            self.port.post(paste) if hasattr(self.port, "post") else paste()
 
     # ------------------------------------------------------------------------------------------ models
     def cmd_model(self, args: str) -> None:

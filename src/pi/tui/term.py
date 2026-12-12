@@ -39,6 +39,11 @@ def parse_keys(data: str) -> List[Key]:
     keys: List[Key] = []
     i = 0
     n = len(data)
+    body = data.rstrip("\r\n")
+    if "\x1b" not in data and ("\r" in body or "\n" in body) and any(ch >= " " for ch in body):
+        # several lines in one read without bracketed-paste markers (older consoles, right-click paste): a paste, so its
+        # line breaks must not act as Enter and send each line on its own
+        return [Key("paste", data.replace("\r\n", "\n").replace("\r", "\n"), raw=data)]
     while i < n:
         c = data[i]
         if data.startswith("\x1b[200~", i):
