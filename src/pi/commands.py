@@ -69,6 +69,8 @@ OMNI_EXTRAS: List[Tuple[str, str, Optional[str]]] = [
     ("retry", "Send your last message again", None),
     ("btw", "Ask a side question about this conversation without adding it to the history", "<question>"),
     ("handoff", "Summarise this session and continue in a fresh one", "[what to focus on]"),
+    ("agents", "Live status of all subagents (Omni task + Claude CLI); /agents show <id|main> for a transcript tail",
+     "[show <id|main>]"),
     ("loop", "Run a prompt several times in a row (stops on interrupt or when the reply contains DONE)", "<times> <prompt>"),
     ("commands", "Command sources: pick which extension/prompt/skill a duplicate /command runs, rename prefixes",
      "[list|conflicts|prefer <name> <prefix:name>|prefix <source> <new>|reset]"),
@@ -189,6 +191,25 @@ class PortInteraction:
             cancel.wait()
             return None
         return self.port.input(message, placeholder=placeholder)
+
+
+_WATCH_MOD = None
+
+
+def load_watch_module():
+    """tools/omni_watch.py loaded by path (it is a standalone script, not part of the package). Cached: the
+    /agents view calls this per row per frame, so it must not re-execute the file each time."""
+    global _WATCH_MOD
+    if _WATCH_MOD is not None:
+        return _WATCH_MOD
+    import importlib.util
+    from pathlib import Path
+    f = Path(__file__).resolve().parents[2] / "tools" / "omni_watch.py"
+    spec = importlib.util.spec_from_file_location("omni_watch", f)
+    w = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(w)
+    _WATCH_MOD = w
+    return w
 
 
 class Commands:
@@ -946,6 +967,22 @@ class Commands:
         if self.s.new_session():
             self.port.reset_transcript()
             self.s.prompt("Continue this work from the handoff note below.\n\n" + doc)
+
+    def cmd_agents(self, args: str) -> None:
+        parts = args.split()
+        if not (parts and parts[0] in ("show", "list")) and "--text" not in parts and hasattr(self.port, "open_agents"):
+            self.port.open_agents()     # interactive picker + live transcript (TUI only)
+            return
+        try:
+            w = load_watch_module()
+            w.C = {k: "" for k in w.C}
+            if parts and parts[0] == "show" and len(parts) > 1:
+                out = w.show_text(parts[1], self.s.cwd, tail=40)
+            else:
+                out = w.list_text(self.s.cwd, "--all" in parts)
+        except Exception as e:
+            out = f"/agents failed: {type(e).__name__}: {e}"
+        self.port.notify(out, "info")
 
     def cmd_loop(self, args: str) -> None:
         count, _, text = args.strip().partition(" ")

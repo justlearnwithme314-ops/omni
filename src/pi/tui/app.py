@@ -210,6 +210,9 @@ class InteractiveApp:
                 self.dirty = True
                 self._sync_ext_size()
             now = time.time()
+            if self.dialogs and self.dialogs[-1].kind == "agents":
+                from . import agents_view
+                agents_view.tick(self, self.dialogs[-1])
             animating = self.working or any(b.animated() for b in self.blocks[-6:])
             if self.toast and now > self.toast[2]:
                 self.toast = None
@@ -314,6 +317,15 @@ class InteractiveApp:
                 done.wait(2)
                 break
         return box.get("v")
+
+    def open_agents(self) -> None:
+        from . import agents_view
+
+        def go() -> None:
+            d = Dialog("agents", "Agents", lambda v: None)
+            d.agents = agents_view.new_state(self.session.cwd)
+            self.dialogs.append(d)
+        self.post(go)
 
     def show(self, title: str, lines: List[str]) -> None:
         self.post(lambda: self.dialogs.append(Dialog("show", title, lambda v: None, lines=lines)))
@@ -1145,6 +1157,10 @@ class InteractiveApp:
                 return
             self.session.ext.custom_input(d.custom_id, k.raw or k.text)
             return
+        if d.kind == "agents":
+            from . import agents_view
+            agents_view.key(self, d, k)
+            return
         close = lambda v: (self.dialogs.remove(d), d.done(v))  # noqa: E731
         if d.kind == "show":
             if n in ("escape", "enter", "q", "ctrl+c"):
@@ -1531,7 +1547,12 @@ class InteractiveApp:
         inner = box_w - 4
         lines: List[str] = []
         hint = ""
-        if d.kind == "custom":
+        if d.kind == "agents":
+            from . import agents_view
+            lines, hint, atitle, box_w = agents_view.render(self, d, W, H)
+            lines = [truncate(l, box_w - 4) for l in lines] + ["", fg(p["dim"]) + hint + RESET]
+            box = panel(lines, box_w, p, p["borderAccent"], title=fg(p["accent"]) + BOLD + atitle + RESET, bgc=p["panelBg"])
+        elif d.kind == "custom":
             lines = [truncate(l, inner) for l in d.lines] or [""]
             box_w = min(W - 2, max(20, max(width(l) for l in lines) + 4))
             box = panel(lines[: H - 4], box_w, p, p["borderAccent"], bgc=p["panelBg"])

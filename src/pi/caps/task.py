@@ -195,8 +195,16 @@ def run_subagent(parent: Any, prompt: str, read_only: bool, signal: Any = None, 
             child.caps.after_tool = _after_with_secrets
     child.gate = _ParentGateBridge(parent)
     steps: List[str] = []
+    try:
+        from .sublog import SubLog
+        slog = SubLog(model, prompt.strip().splitlines()[0] if prompt.strip() else "", prompt, child_cwd,
+                      str(getattr(getattr(parent, "sessions", None), "session_id", "") or ""))
+    except Exception:
+        slog = None
 
     def watch(ev: Dict[str, Any]) -> None:
+        if slog is not None:
+            slog.event(ev)
         if ev.get("type") == "tool_execution_start" and on_update:
             args = ev.get("args") or {}
             hint = args.get("path") or args.get("command") or args.get("pattern") or ""
@@ -229,9 +237,13 @@ def run_subagent(parent: Any, prompt: str, read_only: bool, signal: Any = None, 
             tracing_mod.attach_child_session(parent, child, parent_span_id=span["id"])
             if tracing_mod is not None and span is not None else (lambda: None)
         )
+        _err = "error"
         try:
             child.prompt(prompt, source="subagent")
+            _err = ""
         finally:
+            if slog is not None and _err:
+                slog.end("error", "exception or abort")
             try:
                 unsub_trace()
             except Exception:
@@ -254,6 +266,8 @@ def run_subagent(parent: Any, prompt: str, read_only: bool, signal: Any = None, 
             with _gate_lock(parent):
                 parent.sessions.append_custom("subagent-usage", {"usage": dict(usage), "toolCalls": len(steps), "turns": turns})
         if last is None:
+            if slog is not None:
+                slog.end("empty", "no response", usage)
             raise ToolError("the subagent produced no response")
         text = "".join(b.get("text", "") for b in last.get("content") or [] if b.get("type") == "text").strip()
         if span is not None and tracing_mod is not None:
@@ -263,6 +277,9 @@ def run_subagent(parent: Any, prompt: str, read_only: bool, signal: Any = None, 
                     span["output"] = tr_obj.clip(text)
             except Exception:
                 pass
+        if slog is not None:
+            _bad = last.get("stopReason") in ("error", "aborted")
+            slog.end("error" if _bad else "ok", (last.get("errorMessage") or "") if _bad else "", usage)
         if last.get("stopReason") in ("error", "aborted"):
             raise ToolError(f"subagent {last.get('stopReason')}: {last.get('errorMessage') or text or 'no details'}")
         return {"text": text, "usage": usage, "toolCalls": len(steps), "turns": turns,
