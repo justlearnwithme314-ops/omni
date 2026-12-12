@@ -1043,6 +1043,16 @@ class AgentSession:
             return {"behavior": "allow"}
         return {"behavior": "deny", "message": "The user denied this in Omni."}
 
+    def claude_prompt_append(self) -> str:
+        """What a claude-cli model gets after Claude Code's own system prompt: APPEND_SYSTEM.md / --append-system-prompt,
+        the profile's prompt_append and its capabilities' notes - not Omni's base prompt, skills or context files
+        (Claude Code has its own)."""
+        o = self.prompt_options()
+        text = (o.append_system_prompt or "").strip()
+        if text and self.claude_bridged_tools():
+            text += "\n\nOmni's tools named here are available to you as mcp__omni__<name> (for example mcp__omni__todo)."
+        return text
+
     def claude_bridged_tools(self) -> List[ToolDef]:
         """The active profile's Omni tools that Claude Code (claude-cli models) gets as mcp__omni__<name>.
         claudeCli.omniTools: true (default) = all of them, false = none, or a list of names."""
@@ -1147,7 +1157,7 @@ class AgentSession:
                 elif model.get("api") == "claude-cli":  # Claude Code runs in this session's folder, with its settings
                     options.update({"cwd": self.cwd, "claudeCli": self.settings.get("claudeCli") or {},
                                     "sessionKey": self.sessions.session_id, "agentDir": str(self.agent_dir),
-                                    "claudeTools": _ClaudeToolBridge(self)})
+                                    "claudeTools": _ClaudeToolBridge(self), "claudeAppendPrompt": self.claude_prompt_append()})
                     if getattr(self.ui, "has_ui", False):  # its permission questions come to you here
                         options["claudeApprover"] = self._claude_approve
                 elif model.get("api") in ("openai-codex-responses", "github-copilot"):  # ChatGPT workspace / GHE host

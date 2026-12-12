@@ -21,12 +21,19 @@ sid = args[args.index("--resume") + 1] if "--resume" in args else "sess-123"
 partial = "--include-partial-messages" in args
 def out(o): print(json.dumps(o), flush=True)
 def turn(prompt):
+    images = []
+    if isinstance(prompt, list):
+        images = [b["source"]["media_type"] for b in prompt if b.get("type") == "image"]
+        prompt = "".join(b.get("text", "") for b in prompt if b.get("type") == "text")
     with log.open("a", encoding="utf-8") as f:
         env = {k: os.environ.get(k) for k in ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "MY_FLAG")}
         settings = args[args.index("--settings") + 1] if "--settings" in args else None
         if settings and os.path.isfile(settings):
             settings = "FILE:" + pathlib.Path(settings).read_text(encoding="utf-8")
-        f.write(json.dumps({"args": args, "prompt": prompt, "env": env, "pid": os.getpid(), "settings": settings}) + "\n")
+        sp = args[args.index("--append-system-prompt-file") + 1] if "--append-system-prompt-file" in args else None
+        sp = pathlib.Path(sp).read_text(encoding="utf-8") if sp and os.path.isfile(sp) else sp
+        f.write(json.dumps({"args": args, "prompt": prompt, "env": env, "pid": os.getpid(), "settings": settings,
+                            "images": images, "system_append": sp}) + "\n")
     if "FAIL-LOGIN" in prompt:
         sys.stderr.write("Invalid API key - please run /login\n"); sys.stderr.flush(); sys.exit(1)
     out({"type": "system", "subtype": "init", "session_id": sid, "tools": ["Read", "Bash"]})
@@ -220,6 +227,31 @@ class TestClaudeCli(Round):
         self.assertLess(u["percent"], 15)                                                # not 35% of 1M, not 175% of 200k
         self.assertEqual(s.totals()["cacheRead"], 350000)                               # totals still count everything
 
+    def test_pasted_images_reach_claude_code(self):
+        s = self.session_with()
+        s.prompt("what is in this picture?", images=[{"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}])
+        call = self.calls()[0]
+        self.assertEqual((call["prompt"], call["images"]), ("what is in this picture?", ["image/png"]))
+        s.prompt("thanks")
+        self.assertEqual(self.calls()[1]["images"], [])                                   # only the new message's
+
+    def test_the_profile_prompt_follows_claude_codes_own(self):
+        (Path(self.agent) / "APPEND_SYSTEM.md").write_text("Always answer in English.", encoding="utf-8")
+        s = self.session_with(appendSystemPrompt="Be terse.")
+        s.prompt("hi")
+        call = self.calls()[0]
+        self.assertNotIn("--append-system-prompt", call["args"])                          # one file with both
+        self.assertTrue(call["system_append"].startswith("Be terse.\n\nAlways answer in English."))
+        self.assertIn("mcp__omni__", call["system_append"])                               # tcoder bridges tools
+        (Path(self.agent) / "APPEND_SYSTEM.md").write_text("Changed.", encoding="utf-8")
+        s.prompt("again")
+        self.assertEqual(self.calls()[1]["pid"], call["pid"])          # recorded per conversation: no restart for it
+        off = self.session_with(profilePrompt=False, appendSystemPrompt="Be terse.")
+        off.prompt("hi")
+        args = self.calls()[2]["args"]
+        self.assertEqual(args[args.index("--append-system-prompt") + 1], "Be terse.")
+        self.assertNotIn("--append-system-prompt-file", args)
+
     def test_omni_tools_are_offered_without_a_window(self):
         s = self.session_with()                                                          # tcoder: todo, task, ask, fetch
         s.prompt("hi")
@@ -250,8 +282,8 @@ class TestClaudeCli(Round):
         s.prompt("first")
         s.prompt("second")
         first, second = self.calls()
-        for flag in ("--input-format", "--include-partial-messages"):
-            self.assertNotIn(flag, first["args"])
+        self.assertNotEqual(first["pid"], second["pid"])
+        self.assertNotIn("--include-partial-messages", first["args"])
         self.assertEqual(second["args"][second["args"].index("--resume") + 1], "sess-123")
         self.assertEqual(second["prompt"], "second")
         self.assertEqual(self.assistant(s)["stopReason"], "stop")

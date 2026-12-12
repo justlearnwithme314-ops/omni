@@ -279,9 +279,10 @@ Outside the capability system:
   session is saved per Omni session (`claude-cli-sessions.json`) so `--resume` continues it after a restart. Claude
   Code uses its own file/shell tools and permission rules; the active profile's other Omni tools (todo, memory,
   web_search, task, extension tools ...) are offered to it as `mcp__omni__<name>` and run inside Omni with the
-  profile's gates. Usage is the last API call's (the real context size) against the context window Claude Code
+  profile's gates. Pasted images are passed on, and the profile's instructions (APPEND_SYSTEM.md, `prompt_append`)
+  follow Claude Code's own system prompt. Usage is the last API call's (the real context size) against the context window Claude Code
   reports. Settings under `"claudeCli"`: `path`, `permissionMode`, `allowedTools`, `appendSystemPrompt`, `minimal`,
-  `omniTools`, `persistent`, `partialMessages`, `idleMinutes` (see src/pi/ai/claude_cli.py). Whether a Claude
+  `omniTools`, `profilePrompt`, `persistent`, `partialMessages`, `idleMinutes` (see src/pi/ai/claude_cli.py). Whether a Claude
   subscription may be used this way is the user's call under Anthropic's terms; a Console API key avoids it.
 - **Web interface** (Hermes dashboard, OpenClaw control UI): `omni web` opens the agent in a browser tab on this
   machine: streamed answers, folded tool calls, slash commands, pickers and confirmations as dialogs. The address

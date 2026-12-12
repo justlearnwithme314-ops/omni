@@ -22,6 +22,11 @@ the profile's gates and hooks - except Omni's file/shell tools (Claude Code has 
 cycle_memory (Claude Code compacts its own context). Claude Code asks before using them unless your permission mode
 or allowedTools ("mcp__omni" = all of them) allows them.
 
+Images you paste or attach in Omni are sent along with your message. The profile's own instructions
+(APPEND_SYSTEM.md, prompt_append, capability notes) follow Claude Code's system prompt via
+--append-system-prompt-file, together with appendSystemPrompt; Claude Code records that prompt on a conversation's
+first request, so a change applies from the next conversation ("profilePrompt": false turns this off).
+
 Usage: Claude Code's end-of-turn totals add up every API call of the turn (each tool round re-reads the whole
 context), so Omni records the last call's usage - the real context size - with the totals kept as `turnUsage`, and
 takes the context window Claude Code reports for the model (often 1M) instead of a fixed 200k.
@@ -43,7 +48,8 @@ Settings (`settings.json` -> "claudeCli", all optional):
       "persistent": true,                # false: a new claude program per message (the older way)
       "partialMessages": true,           # false: show each message only when it is complete
       "idleMinutes": 30,                 # close a kept-open claude after this long without a message
-      "omniTools": true                  # false: none of Omni's tools; or a list of names to offer
+      "omniTools": true,                 # false: none of Omni's tools; or a list of names to offer
+      "profilePrompt": true              # false: do not add the profile's instructions to Claude Code's prompt
     }
 
 `/claude-minimal on|off` switches minimal mode and saves it.
@@ -299,6 +305,22 @@ def turn_prompt(context: Dict[str, Any], resuming: bool) -> str:
     return f"Earlier in this conversation:\n\n{history}\n\nNow: {latest}" if history else latest
 
 
+def turn_images(context: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Images in the new messages (pasted or attached in Omni), as Claude Code's input blocks."""
+    msgs = [m for m in context.get("messages") or [] if m.get("role") in ("user", "assistant")]
+    cut = len(msgs)
+    while cut > 0 and msgs[cut - 1].get("role") == "user":
+        cut -= 1
+    out = []
+    for m in msgs[cut:]:
+        content = m.get("content")
+        for b in content if isinstance(content, list) else []:
+            if isinstance(b, dict) and b.get("type") == "image" and b.get("data"):
+                out.append({"type": "image", "source": {"type": "base64", "media_type": b.get("mimeType") or "image/png",
+                                                        "data": b["data"]}})
+    return out
+
+
 def _tool_line(block: Dict[str, Any]) -> str:
     args = block.get("input") or {}
     hint = next((str(args[k]) for k in ("command", "file_path", "path", "pattern", "url", "query", "description")
@@ -511,6 +533,15 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     # anything that changes how claude was started means a fresh program (resuming the same Claude Code session);
     # Claude Code reads the MCP tool list once, so a different set of Omni tools (profile switch) restarts it too
     sig = (tuple(cmd), tuple(base), cwd, ask, bridged, json.dumps(settings.get("env") or {}, sort_keys=True, default=str))
+    # the profile's instructions (APPEND_SYSTEM.md, prompt_append, capability notes) go after Claude Code's own
+    # prompt, together with claudeCli.appendSystemPrompt, through a file (multi-line text does not survive cmd.exe).
+    # Claude Code records the prompt on a conversation's first request, so a change applies to new conversations.
+    profile_prompt = str(options.get("claudeAppendPrompt") or "").strip() if settings.get("profilePrompt", True) is not False else ""
+    if profile_prompt:
+        if "--append-system-prompt" in base:
+            i = base.index("--append-system-prompt")
+            profile_prompt = base[i + 1] + "\n\n" + profile_prompt
+            base = base[:i] + base[i + 2:]
     try:
         idle_seconds = float(settings.get("idleMinutes", IDLE_SECONDS / 60)) * 60
     except (TypeError, ValueError):
@@ -533,9 +564,14 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     reused = live is not None
     session_id = None if reused else recall_session(agent_dir, key, cwd)
     if live is None:
-        args = list(base)
-        if persistent:
-            args += ["--input-format", "stream-json"]
+        args = list(base) + ["--input-format", "stream-json"]
+        files: List[str] = []
+        if profile_prompt:
+            fd, path = tempfile.mkstemp(prefix="omni-claude-prompt-", suffix=".md")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(profile_prompt)
+            files.append(path)
+            args += ["--append-system-prompt-file", path]
         if session_id:
             args += ["--resume", session_id]
         token = None
@@ -546,7 +582,6 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 _approval_server.approvers[token] = approver       # type: ignore[union-attr]
             if bridge is not None:
                 _approval_server.bridges[token] = bridge           # type: ignore[union-attr]
-        files: List[str] = []
         full = cmd + (_json_args_to_files(args, files) if len(cmd) > 1 else args)
         kwargs: Dict[str, Any] = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
         try:
@@ -573,6 +608,8 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
             _approval_server.bridges[live.token] = bridge
     proc = live.proc
     prompt = turn_prompt(context, resuming=reused or bool(session_id))
+    images = turn_images(context)
+    content: Any = ([{"type": "text", "text": prompt}] if prompt else []) + images if images else prompt
 
     signal = options.get("signal")
     stop_watch = threading.Event()
@@ -591,12 +628,10 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     window = 0
     try:
         try:
-            if persistent:
-                proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": prompt}}) + "\n")
-                proc.stdin.flush()
-            else:
-                proc.stdin.write(prompt)
-                proc.stdin.close()
+            proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n")
+            proc.stdin.flush()
+            if not persistent:
+                proc.stdin.close()                      # one message, then claude finishes and exits
         except (OSError, ValueError):
             pass                                        # claude already exited; reported below
         got_text = False
