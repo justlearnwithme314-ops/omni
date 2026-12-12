@@ -1043,6 +1043,32 @@ class AgentSession:
             return {"behavior": "allow"}
         return {"behavior": "deny", "message": "The user denied this in Omni."}
 
+    def _say(self, text: str, level: str = "info") -> None:
+        for name, call in (("ext_notify", lambda f: f(message=text, type=level)), ("notify", lambda f: f(text, level))):
+            fn = getattr(self.ui, name, None)
+            if callable(fn):
+                try:
+                    call(fn)
+                    return
+                except Exception:
+                    continue
+
+    def _compact_claude_cli(self, instructions: Optional[str]) -> Optional[Dict[str, Any]]:
+        """/compact with a claude-cli model compacts the Claude Code session itself (Omni's copy only mirrors it)."""
+        from .ai.claude_cli import compact_session
+        before = int(self.context_usage().get("tokens") or 0)
+        options = {"cwd": self.cwd, "claudeCli": self.settings.get("claudeCli") or {},
+                   "sessionKey": self.sessions.session_id, "agentDir": str(self.agent_dir)}
+        try:
+            if not compact_session(self.model, options, instructions):
+                self._say("Nothing to compact yet: Claude Code has no session for this conversation.", "info")
+                return None
+        except Exception as e:
+            self._say(f"Compaction failed: {e}", "error")
+            return None
+        self.sessions.append_custom("claude-compact", {"tokensBefore": before, "instructions": instructions or ""})
+        return {"tokensBefore": before}
+
     def claude_prompt_append(self) -> str:
         """What a claude-cli model gets after Claude Code's own system prompt: APPEND_SYSTEM.md / --append-system-prompt,
         the profile's prompt_append and its capabilities' notes - not Omni's base prompt, skills or context files
@@ -1515,10 +1541,14 @@ class AgentSession:
         c = self.settings.get("compaction") or {}
         if not c.get("enabled", True) or not self.model:
             return False
+        if self.model.get("api") == "claude-cli":       # Claude Code compacts its own context (claudeCli.compactWindow)
+            return False
         u = self.context_usage()
         return bool(u["contextWindow"]) and u["tokens"] > u["contextWindow"] - int(c.get("reserveTokens", 16384))
 
     def compact(self, custom_instructions: Optional[str] = None, reason: str = "manual") -> Optional[Dict[str, Any]]:
+        if (self.model or {}).get("api") == "claude-cli":
+            return self._compact_claude_cli(custom_instructions) if reason == "manual" else None
         ctx = self.sessions.build_context()
         entries = [e for e in ctx["entries"] if e["type"] != "compaction"]
         prev = next((e for e in ctx["entries"] if e["type"] == "compaction"), None)

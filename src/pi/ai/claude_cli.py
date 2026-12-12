@@ -49,8 +49,19 @@ Settings (`settings.json` -> "claudeCli", all optional):
       "partialMessages": true,           # false: show each message only when it is complete
       "idleMinutes": 30,                 # close a kept-open claude after this long without a message
       "omniTools": true,                 # false: none of Omni's tools; or a list of names to offer
-      "profilePrompt": true              # false: do not add the profile's instructions to Claude Code's prompt
+      "profilePrompt": true,             # false: do not add the profile's instructions to Claude Code's prompt
+      # token efficiency (every API call re-sends the whole conversation; 0/false = Claude Code's own default)
+      "compactWindow": 200000,           # Claude Code compacts near this many tokens (min 100000; its default ~1M)
+      "bashOutputChars": 20000,          # BASH_MAX_OUTPUT_LENGTH
+      "mcpOutputTokens": 10000,          # MAX_MCP_OUTPUT_TOKENS (Omni's tools' results)
+      "subagents": true,                 # a cheap `scout` subagent (scoutModel, default haiku) to delegate reading to
+      "scoutModel": "haiku", "agents": {},   # more subagents: Claude Code's --agents format
+      "backgroundTasks": false,          # true: let subagents/commands run past the end of a turn
+      "efficiencyNote": true             # a short note asking the model to delegate and keep output small
     }
+
+`/compact` in Omni compacts the Claude Code session itself (a short `claude --resume` running `/compact`); Omni's
+own automatic compaction is off for these models, since Claude Code compacts at compactWindow by itself.
 
 `/claude-minimal on|off` switches minimal mode and saves it.
 
@@ -94,7 +105,23 @@ PERMISSION_HELP = {
 # "minimal": true - Claude Code without its extras, while keeping your normal sign-in (its own --bare mode needs an
 # API key): no skills or slash commands, no MCP servers, no hooks or custom status line, no CLAUDE.md or auto memory,
 # and only the built-in tools needed for coding (change them with "tools").
-MINIMAL_TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
+MINIMAL_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,Agent"
+
+# ---- token efficiency. Every API call re-sends the whole conversation, so its size is what costs most.
+COMPACT_WINDOW = 200_000        # Claude Code compacts when the context nears this (its own default follows the 1M window)
+BASH_OUTPUT_CHARS = 20_000      # Claude Code's default is 30k
+MCP_OUTPUT_TOKENS = 10_000      # Omni's tools' results (Claude Code's default is 25k)
+SCOUT = {"description": "Cheap, fast helper for broad searches and for reading many or large files. Give it a precise "
+                        "question; it returns a short summary with file paths and line numbers.",
+         "prompt": "Find exactly what you are asked. Use Glob/Grep first, read only the relevant parts (offset/limit). "
+                   "Reply in at most 15 lines: the answer, with file:line references. No preamble.",
+         "tools": ["Read", "Glob", "Grep", "Bash"], "model": "haiku"}
+EFFICIENCY_NOTE = (
+    "Token budget: every tool call re-sends this whole conversation, so keep it small. Delegate broad searches and "
+    "reading of many or large files to the `scout` subagent (Agent tool) and work from its summary. Read only what you "
+    "need (Grep, offset/limit) rather than whole files; trim command output (head, tail, grep, quiet flags). Batch "
+    "independent commands into one call, do not re-read a file you just edited, and run long test suites once, at "
+    "the end, rather than repeatedly.")
 # Omni tools not offered to Claude Code: it has its own file/shell tools, codemode/tool_search are Omni's own model
 # plumbing, and cycle_memory compacts Omni's copy of the chat, not Claude Code's (which compacts itself)
 NOT_BRIDGED = frozenset({"read", "bash", "edit", "write", "grep", "find", "ls", "codemode", "tool_search", "cycle_memory"})
@@ -154,6 +181,11 @@ def build_args(model: str, settings: Dict[str, Any], session_id: Optional[str], 
         extra_settings.setdefault("disableAllHooks", True)
     if extra_settings:
         args += ["--settings", json.dumps(extra_settings)]
+    if settings.get("subagents", True) is not False:   # a cheap helper the model can delegate reading/searching to
+        agents = {"scout": dict(SCOUT, model=str(settings.get("scoutModel") or "haiku"))}
+        if isinstance(settings.get("agents"), dict):
+            agents.update(settings["agents"])
+        args += ["--agents", json.dumps(agents)]
     if settings.get("systemPrompt"):                   # replaces Claude Code's whole prompt, tool guidance included
         args += ["--system-prompt", str(settings["systemPrompt"])]
     if session_id:
@@ -263,10 +295,27 @@ def describe_request(tool: str, tool_input: Dict[str, Any]) -> str:
     return f"{tool} {json.dumps(tool_input)[:300]}" if tool_input else tool
 
 
+def efficiency_env(settings: Dict[str, Any]) -> Dict[str, str]:
+    """Claude Code limits that keep the context small (each 0/false leaves Claude Code's own default)."""
+    out: Dict[str, str] = {}
+    window = settings.get("compactWindow", COMPACT_WINDOW)
+    if window:
+        out["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(max(100_000, int(window)))      # Claude Code's minimum
+    if settings.get("backgroundTasks", False) is not True:
+        out["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"   # subagents finish inside the turn, not after Omni moved on
+    for key, env_name, default in (("bashOutputChars", "BASH_MAX_OUTPUT_LENGTH", BASH_OUTPUT_CHARS),
+                                   ("mcpOutputTokens", "MAX_MCP_OUTPUT_TOKENS", MCP_OUTPUT_TOKENS)):
+        v = settings.get(key, default)
+        if v:
+            out[env_name] = str(int(v))
+    return out
+
+
 def build_env(settings: Dict[str, Any], base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = dict(os.environ if base is None else base)
     if settings.get("minimal"):
         env.update(MINIMAL_ENV)
+    env.update(efficiency_env(settings))
     if isinstance(settings.get("env"), dict):
         env.update({str(k): str(v) for k, v in settings["env"].items()})
     return env
@@ -409,7 +458,7 @@ def _json_args_to_files(args: List[str], files: List[str]) -> List[str]:
     --mcp-config and --settings get a temporary file instead (Claude Code accepts either)."""
     out = list(args)
     for i in range(len(out) - 1):
-        if out[i] in ("--mcp-config", "--settings") and out[i + 1].lstrip().startswith("{"):
+        if out[i] in ("--mcp-config", "--settings", "--agents") and out[i + 1].lstrip().startswith("{"):
             fd, path = tempfile.mkstemp(prefix="omni-claude-", suffix=".json")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(out[i + 1])
@@ -532,11 +581,14 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     env = build_env(settings)
     # anything that changes how claude was started means a fresh program (resuming the same Claude Code session);
     # Claude Code reads the MCP tool list once, so a different set of Omni tools (profile switch) restarts it too
-    sig = (tuple(cmd), tuple(base), cwd, ask, bridged, json.dumps(settings.get("env") or {}, sort_keys=True, default=str))
+    sig = (tuple(cmd), tuple(base), cwd, ask, bridged, json.dumps({k: v for k, v in env.items() if os.environ.get(k) != v},
+                                                                  sort_keys=True))
     # the profile's instructions (APPEND_SYSTEM.md, prompt_append, capability notes) go after Claude Code's own
     # prompt, together with claudeCli.appendSystemPrompt, through a file (multi-line text does not survive cmd.exe).
     # Claude Code records the prompt on a conversation's first request, so a change applies to new conversations.
     profile_prompt = str(options.get("claudeAppendPrompt") or "").strip() if settings.get("profilePrompt", True) is not False else ""
+    if settings.get("efficiencyNote", True) is not False:
+        profile_prompt = (profile_prompt + "\n\n" if profile_prompt else "") + EFFICIENCY_NOTE
     if profile_prompt:
         if "--append-system-prompt" in base:
             i = base.index("--append-system-prompt")
@@ -731,6 +783,9 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     message = b.message()
     if turn_usage:
         message["turnUsage"] = turn_usage
+    cw = efficiency_env(settings).get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+    if cw:
+        window = min(window, int(cw)) if window else int(cw)     # Omni's % then means "how close to compaction"
     if window:
         message["contextWindow"] = window
         model["contextWindow"] = window                 # what Claude Code says this model has (often 1M)
@@ -747,6 +802,66 @@ def _context_window(model_usage: Any, alias: str) -> int:
         return int(max(int(v["contextWindow"]) for v in pick)) if pick else 0
     except (TypeError, ValueError):
         return 0
+
+
+def compact_session(model: Dict[str, Any], options: Dict[str, Any], instructions: Optional[str] = None) -> bool:
+    """Omni's /compact for a claude-cli conversation: Claude Code compacts its own session (`/compact`). Runs a short
+    separate `claude --resume` with slash commands on (minimal mode turns them off); the kept-open program is closed
+    first and the next message resumes the compacted session. False when there is no Claude Code session yet."""
+    from .stream import ProviderError
+    settings = options.get("claudeCli") if isinstance(options.get("claudeCli"), dict) else {}
+    cmd = find_claude(settings.get("path"))
+    if cmd is None:
+        raise ProviderError("The claude program was not found.", status=400)
+    cwd = os.path.abspath(options.get("cwd") or os.getcwd())
+    agent_dir, key = options.get("agentDir"), str(options.get("sessionKey") or "")
+    sid = recall_session(agent_dir, key, cwd) if key else None
+    if not sid:
+        return False
+    with _LOCK:
+        live = _LIVE.get(key)
+        if live is not None and live.busy.locked():
+            raise ProviderError("Claude Code is still answering; compact after it finishes.", status=409)
+        _LIVE.pop(key, None)
+    if live is not None:
+        live.close()
+    args = [a for a in build_args(str(model.get("cliModel") or model.get("id") or ""), settings, sid)
+            if a != "--disable-slash-commands"] + ["--input-format", "stream-json"]
+    files: List[str] = []
+    full = cmd + (_json_args_to_files(args, files) if len(cmd) > 1 else args)
+    text = "/compact" + (f" {instructions.strip()}" if instructions and instructions.strip() else "")
+    try:
+        proc = subprocess.Popen(full, cwd=cwd, env=build_env(settings), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        try:
+            out, err = proc.communicate(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n",
+                                        timeout=900)
+        except subprocess.TimeoutExpired:
+            _kill(proc)
+            raise ProviderError("Claude Code took too long to compact.", status=408) from None
+    except OSError as e:
+        raise ProviderError(f"could not start claude: {e}", status=400) from None
+    finally:
+        for f in files:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    compacted, result = False, ""
+    for line in (out or "").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == "system" and ev.get("subtype") == "compact_boundary":
+            compacted = True
+        if ev.get("session_id"):
+            remember_session(agent_dir, key, str(ev["session_id"]), cwd)
+        if ev.get("type") == "result":
+            result = str(ev.get("result") or "")
+    if not compacted:
+        raise ProviderError(f"Claude Code did not compact: {(result or err or '').strip()[-300:]}", status=400)
+    return True
 
 
 def forget_sessions() -> None:

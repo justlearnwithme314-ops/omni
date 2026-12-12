@@ -60,10 +60,19 @@ def turn(prompt):
         out({"type": "stream_event", "event": {"type": "message_stop"}})
     out({"type": "result", "subtype": "success", "is_error": False, "result": "The file says hello.", "session_id": sid,
          "usage": {"input_tokens": 12, "output_tokens": 7, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 0}})
+def compact():
+    out({"type": "system", "subtype": "init", "session_id": sid})
+    if "--disable-slash-commands" in args:
+        out({"type": "result", "subtype": "success", "result": "/compact isn't available in this environment.", "session_id": sid}); return
+    with log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"args": args, "prompt": "/compact", "pid": os.getpid(), "compact": True}) + "\n")
+    out({"type": "system", "subtype": "compact_boundary", "session_id": sid})
+    out({"type": "result", "subtype": "success", "result": "", "session_id": sid})
 if "--input-format" in args:           # kept open: one JSON message per line until stdin closes
     for line in sys.stdin:
         if line.strip():
-            turn(json.loads(line)["message"]["content"])
+            c = json.loads(line)["message"]["content"]
+            compact() if isinstance(c, str) and c.startswith("/compact") else turn(c)
 else:
     turn(sys.stdin.read())
 '''
@@ -215,7 +224,7 @@ class TestClaudeCli(Round):
         self.assertEqual(last["args"][last["args"].index("--resume") + 1], "sess-123")
 
     def test_usage_is_the_last_call_and_the_window_is_claude_codes(self):
-        s = self.session_with()
+        s = self.session_with(compactWindow=0)
         s.prompt("MULTI step")
         m = self.assistant(s)
         self.assertEqual((m["usage"]["input"], m["usage"]["cacheRead"], m["usage"]["cacheWrite"], m["usage"]["output"]),
@@ -246,7 +255,7 @@ class TestClaudeCli(Round):
         (Path(self.agent) / "APPEND_SYSTEM.md").write_text("Changed.", encoding="utf-8")
         s.prompt("again")
         self.assertEqual(self.calls()[1]["pid"], call["pid"])          # recorded per conversation: no restart for it
-        off = self.session_with(profilePrompt=False, appendSystemPrompt="Be terse.")
+        off = self.session_with(profilePrompt=False, efficiencyNote=False, appendSystemPrompt="Be terse.")
         off.prompt("hi")
         args = self.calls()[2]["args"]
         self.assertEqual(args[args.index("--append-system-prompt") + 1], "Be terse.")
@@ -277,6 +286,35 @@ class TestClaudeCli(Round):
         self.assertNotEqual(first["pid"], second["pid"])
         self.assertEqual(second["args"][second["args"].index("--resume") + 1], "sess-123")
 
+    def test_token_limits_and_the_scout_subagent(self):
+        env = claude_cli.build_env({}, {})
+        self.assertEqual((env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"],
+                          env["BASH_MAX_OUTPUT_LENGTH"], env["MAX_MCP_OUTPUT_TOKENS"]), ("200000", "1", "20000", "10000"))
+        self.assertEqual(claude_cli.build_env({"compactWindow": 50000}, {})["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "100000")
+        args = claude_cli.build_args("opus", {"scoutModel": "sonnet"}, None)
+        agents = json.loads(args[args.index("--agents") + 1])
+        self.assertEqual(agents["scout"]["model"], "sonnet")
+        self.assertNotIn("--agents", claude_cli.build_args("opus", {"subagents": False}, None))
+        s = self.session_with()
+        s.prompt("MULTI step")
+        self.assertEqual(self.assistant(s)["contextWindow"], 200000)                    # % = how close to compaction
+        self.assertIn("scout", self.calls()[0]["system_append"])                        # the efficiency note
+
+    def test_compact_compacts_the_claude_code_session(self):
+        s = self.session_with(minimal=True)
+        self.assertIsNone(s.compact())                                                   # no Claude Code session yet
+        s.prompt("first")
+        e = s.compact("keep the plan")
+        self.assertIsNotNone(e)
+        run = [c for c in self.calls() if c.get("compact")][0]
+        self.assertEqual(run["args"][run["args"].index("--resume") + 1], "sess-123")
+        self.assertNotIn("--disable-slash-commands", run["args"])                      # /compact needs them
+        self.assertEqual(claude_cli._LIVE, {})                                         # next message resumes it
+        s.prompt("after")
+        last = self.calls()[-1]
+        self.assertEqual((last["prompt"], last["args"][last["args"].index("--resume") + 1]), ("after", "sess-123"))
+        self.assertFalse(s._should_compact())                                          # never Omni's own compaction
+
     def test_one_program_per_message_when_not_persistent(self):
         s = self.session_with(persistent=False, partialMessages=False)
         s.prompt("first")
@@ -294,8 +332,8 @@ class TestClaudeCli(Round):
                               disallowedTools=["Bash(rm *)"], appendSystemPrompt="Be terse.")
         s.prompt("hi")
         args = self.calls()[0]["args"]
-        for flag, value in (("--permission-mode", "acceptEdits"), ("--append-system-prompt", "Be terse.")):
-            self.assertEqual(args[args.index(flag) + 1], value)
+        self.assertEqual(args[args.index("--permission-mode") + 1], "acceptEdits")
+        self.assertTrue(self.calls()[0]["system_append"].startswith("Be terse."))
         i = args.index("--allowedTools")
         self.assertEqual(args[i + 1:i + 3], ["Read", "Bash(git log *)"])                # one argument per rule
         self.assertEqual(args[args.index("--disallowedTools") + 1], "Bash(rm *)")
@@ -317,7 +355,7 @@ class TestClaudeCli(Round):
         args = claude_cli.build_args("sonnet", {"minimal": True}, None)
         for flag in ("--disable-slash-commands", "--strict-mcp-config"):
             self.assertIn(flag, args)
-        self.assertEqual(args[args.index("--tools") + 1], "Bash,Read,Edit,Write,Glob,Grep")
+        self.assertEqual(args[args.index("--tools") + 1], "Bash,Read,Edit,Write,Glob,Grep,Agent")
         self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"disableAllHooks": True})
         self.assertEqual(claude_cli.build_env({"minimal": True}, {})["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1")
         plain = claude_cli.build_args("sonnet", {}, None)
@@ -334,7 +372,9 @@ class TestClaudeCli(Round):
         self.assertEqual(json.loads(merged[merged.index("--settings") + 1]), {"model": "x", "disableAllHooks": False})  # yours wins
         sp = claude_cli.build_args("haiku", {"systemPrompt": "Only code."}, None)
         self.assertEqual(sp[sp.index("--system-prompt") + 1], "Only code.")
-        self.assertEqual(claude_cli.build_env({"env": {"MY_FLAG": 1}}, {"A": "b"}), {"A": "b", "MY_FLAG": "1"})
+        env = claude_cli.build_env({"env": {"MY_FLAG": 1}, "compactWindow": 0, "bashOutputChars": 0, "mcpOutputTokens": 0,
+                                    "backgroundTasks": True}, {"A": "b"})
+        self.assertEqual(env, {"A": "b", "MY_FLAG": "1"})                                # every limit can be turned off
 
     def test_minimal_mode_reaches_the_real_process(self):
         s = self.session_with(minimal=True, env={"MY_FLAG": "yes"})
@@ -461,7 +501,7 @@ class TestPermissionCommand(CapCase):
         self.assertIn("minimal mode is off", p.notes[-1][1])
         Commands(s, p).run("claude-minimal", "on")
         self.assertIs(json.loads((Path(s.agent_dir) / "settings.json").read_text(encoding="utf-8"))["claudeCli"]["minimal"], True)
-        self.assertIn("Tools: Bash,Read,Edit,Write,Glob,Grep", (Commands(s, p).run("claude-minimal", "status"), p.notes[-1][1])[1])
+        self.assertIn("Tools: Bash,Read,Edit,Write,Glob,Grep,Agent", (Commands(s, p).run("claude-minimal", "status"), p.notes[-1][1])[1])
         Commands(s, p).run("claude-minimal", "off")
         self.assertIs(s.settings.get("claudeCli")["minimal"], False)
         Commands(s, p).run("claude-minimal", "maybe")

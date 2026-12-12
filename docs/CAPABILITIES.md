@@ -280,9 +280,11 @@ Outside the capability system:
   Code uses its own file/shell tools and permission rules; the active profile's other Omni tools (todo, memory,
   web_search, task, extension tools ...) are offered to it as `mcp__omni__<name>` and run inside Omni with the
   profile's gates. Pasted images are passed on, and the profile's instructions (APPEND_SYSTEM.md, `prompt_append`)
-  follow Claude Code's own system prompt. Usage is the last API call's (the real context size) against the context window Claude Code
+  follow Claude Code's own system prompt. Token efficiency: Claude Code compacts at `compactWindow` (200k) instead of
+  near 1M, `/compact` compacts the Claude Code session itself, a cheap `scout` subagent (Haiku) takes broad searches
+  and reading, Bash/MCP output is capped and subagents finish inside the turn. Usage is the last API call's (the real context size) against the context window Claude Code
   reports. Settings under `"claudeCli"`: `path`, `permissionMode`, `allowedTools`, `appendSystemPrompt`, `minimal`,
-  `omniTools`, `profilePrompt`, `persistent`, `partialMessages`, `idleMinutes` (see src/pi/ai/claude_cli.py). Whether a Claude
+  `omniTools`, `profilePrompt`, `compactWindow`, `subagents`, `persistent`, `partialMessages`, `idleMinutes` (see src/pi/ai/claude_cli.py). Whether a Claude
   subscription may be used this way is the user's call under Anthropic's terms; a Console API key avoids it.
 - **Web interface** (Hermes dashboard, OpenClaw control UI): `omni web` opens the agent in a browser tab on this
   machine: streamed answers, folded tool calls, slash commands, pickers and confirmations as dialogs. The address
