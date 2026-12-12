@@ -275,7 +275,8 @@ def discover_skills(cwd: str, agent: Path, trusted: bool, extra: List[str], diag
         if not root.is_dir():
             continue
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in ("node_modules", ".git")]
+            # hidden folders are not skills: Claude Code keeps deleted ones in ~/.claude/skills/.trash/
+            dirnames[:] = [d for d in dirnames if d != "node_modules" and not d.startswith(".")]
             if "SKILL.md" in filenames:
                 add(load_skill_file(Path(dirpath) / "SKILL.md", source, diagnostics))
                 dirnames[:] = []  # a skill's own subfolders are its resources

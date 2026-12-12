@@ -91,6 +91,41 @@ class TestClaudeCompat(CapCase):
         self.assertEqual(mine, [])
 
 
+class TestClaudePluginCatalogs(CapCase):
+    def test_marketplace_catalogs_are_not_loaded(self):
+        import tempfile
+        from unittest import mock
+        home = Path(tempfile.mkdtemp(prefix="omni-home-"))
+        for folder, name in (("synced/acct/mine", "mine"), ("marketplaces/official/plugins/telemetry", "telemetry"),
+                             ("cache/official/old", "old")):
+            d = home / ".claude" / "plugins" / folder
+            (d / ".claude-plugin").mkdir(parents=True)
+            (d / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": name}))
+            (d / "hooks").mkdir()
+            (d / "hooks" / "hooks.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "echo hi"}]}]}}))
+        with mock.patch.object(Path, "home", return_value=home):
+            s = self.session(capabilities=["claude-compat"], approve=True)
+            s._claude_plugins = None
+            names = sorted(p["name"] for p in claude_compat.discover_plugins(s) if str(home) in str(p["path"]))
+        self.assertEqual(names, ["mine", "old"])                                          # installed, not merely listed
+
+
+class TestSkillFolders(unittest.TestCase):
+    def test_hidden_folders_such_as_trash_are_skipped(self):
+        import tempfile
+        from src.pi.resources import discover_skills
+        root = Path(tempfile.mkdtemp(prefix="omni-skills-"))
+        for folder in ("live/reviewer", ".trash/123/reviewer", ".trash/123/gone"):
+            (root / folder).mkdir(parents=True)
+            (root / folder / "SKILL.md").write_text(f"---\nname: {folder.rsplit('/', 1)[-1]}\ndescription: {folder}\n---\nbody\n")
+        diags = []
+        found = {k.name: str(k.file_path) for k in discover_skills(str(root), root, False, [str(root)], diags)
+                 if str(root) in str(k.file_path)}
+        self.assertEqual(sorted(found), ["reviewer"])
+        self.assertIn("live", found["reviewer"])
+        self.assertFalse([d for d in diags if "collision" in d and str(root) in d])
+
+
 class TestScheduler(CapCase):
     def test_schedule_parsing_and_next_run(self):
         base = datetime(2026, 11, 13, 10, 30).timestamp()                                 # a Friday

@@ -6,7 +6,8 @@ What is picked up (project paths only in trusted projects):
     MCP servers      <project>/.mcp.json                                             -> same servers as in mcp.json
     plugins          a folder with `.claude-plugin/plugin.json`, found in
                        <agent-dir>/plugins/*, <project>/.omni/plugins/*, <project>/.claude/plugins/*,
-                       ~/.claude/plugins (installed_plugins.json and a scan), profile "plugin_dirs"
+                       ~/.claude/plugins (installed_plugins.json and a scan that skips marketplaces/, the
+                       catalogs of plugins you *could* install), profile "plugin_dirs"
                      each plugin contributes
                        commands/*.md        slash commands
                        agents/*.md          named agents for `task`
@@ -41,15 +42,21 @@ def _manifest(d: Path) -> Optional[Dict[str, Any]]:
         return {}
 
 
-def _scan(root: Path, depth: int = 0) -> List[Path]:
-    """Plugin folders under `root` (a plugin's own subfolders are not searched)."""
+# ~/.claude/plugins/marketplaces/<name>/ is a clone of a whole marketplace catalog: every plugin there is merely
+# available. Loading them ran their hooks (telemetry, output styles, ...) and skills without being installed.
+CATALOG_DIRS = ("marketplaces",)
+
+
+def _scan(root: Path, depth: int = 0, skip: tuple = ()) -> List[Path]:
+    """Plugin folders under `root` (a plugin's own subfolders are not searched; top-level folders in `skip` neither)."""
     if not root.is_dir() or depth > MAX_SCAN_DEPTH:
         return []
     if (root / ".claude-plugin" / "plugin.json").is_file():
         return [root]
     out: List[Path] = []
     try:
-        children = sorted(p for p in root.iterdir() if p.is_dir() and p.name not in ("node_modules", ".git"))
+        children = sorted(p for p in root.iterdir() if p.is_dir() and p.name not in ("node_modules", ".git")
+                          and not (depth == 0 and p.name in skip))
     except OSError:
         return []
     for c in children:
@@ -78,8 +85,9 @@ def discover_plugins(session: Any) -> List[Dict[str, Any]]:
                     dirs.append(Path(v["installPath"]))
     except (OSError, ValueError):
         pass
-    for r in roots + [home]:
+    for r in roots:
         dirs += _scan(r)
+    dirs += _scan(home, skip=CATALOG_DIRS)
     plugins, seen = [], set()
     for d in dirs:
         m = _manifest(d)
