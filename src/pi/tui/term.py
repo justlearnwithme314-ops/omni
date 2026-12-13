@@ -153,7 +153,7 @@ class Terminal:
     # ------------------------------------------------------------------------------------------------ mode
     def enter(self, alt_screen: bool = True, mouse: bool = True) -> None:
         if IS_WINDOWS:
-            self._win_enter()
+            self._win_enter(keep_quick_edit=not mouse)
         else:
             import termios
             import tty
@@ -185,7 +185,7 @@ class Terminal:
             import termios
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._saved)
 
-    def _win_enter(self) -> None:
+    def _win_enter(self, keep_quick_edit: bool = False) -> None:
         import ctypes
         from ctypes import wintypes
         k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
@@ -197,6 +197,8 @@ class Terminal:
         k32.GetConsoleMode(hin, ctypes.byref(mode))
         self._win_in_mode = mode.value
         new = (mode.value & ~(0x0001 | 0x0002 | 0x0004 | 0x0040)) | 0x0200 | 0x0080  # raw, VT input, no quick-edit
+        if keep_quick_edit:
+            new |= 0x0040  # mouse capture off: keep the console's own select-and-copy (Quick Edit)
         k32.SetConsoleMode(hin, new)
         try:
             k32.SetConsoleOutputCP(65001)

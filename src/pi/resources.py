@@ -22,6 +22,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "theme": "omni",
     "quietStartup": False,
     "tuiMode": "fullscreen",
+    "tuiMouse": True,
     "hideThinkingBlock": False,
     "enableSkillCommands": True,
     "autocompleteMaxVisible": 5,

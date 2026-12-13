@@ -94,7 +94,7 @@ EXCLUDED = [
 # lists, trust and anything unknown stay behind.
 SETTINGS_KEYS = ("theme", "defaultThinkingLevel", "defaultProvider", "defaultModel", "enabledModels", "fallbackModels",
                  "modelRoles", "retry", "compaction", "quietStartup", "doubleEscapeAction", "steeringMode", "followUpMode",
-                 "hideThinkingBlock", "enableSkillCommands", "autocompleteMaxVisible", "tuiMode", "images",
+                 "hideThinkingBlock", "enableSkillCommands", "autocompleteMaxVisible", "tuiMode", "tuiMouse", "images",
                  "parallelReadOnlyTools", "branchSummary")
 INSTRUCTION_EXTRA = ("SYSTEM.md", "APPEND_SYSTEM.md")
 _CRED_KEY = re.compile(r"api[-_]?key|secret|passw|credential|auth|bearer|private[-_]?key|token(?!s)", re.I)

@@ -136,6 +136,8 @@ class InteractiveApp:
         self.customs: Dict[str, Dialog] = {}
         st = self.session.settings
         self.regular = (os.environ.get("OMNI_TUI_MODE") or st.get("tuiMode", "fullscreen")) == "regular"
+        # "tuiMouse": false (or OMNI_TUI_MOUSE=0) leaves the mouse to the terminal so text can be selected and copied
+        self.mouse = not self.regular and str(os.environ.get("OMNI_TUI_MOUSE", st.get("tuiMouse", True))).lower() not in ("0", "false", "off", "no")
         self.image_store = inline_images.ImageStore()
         self.image_protocol = inline_images.detect_protocol(lambda k, d=None: st.get(k, d))
         self.ext_editor_lines: Optional[List[str]] = None   # ctx.ui.setEditorComponent
@@ -166,7 +168,7 @@ class InteractiveApp:
         s.subscribe(lambda ev: self.inbox.put(("agent", ev)))
         threading.Thread(target=s.finish_start, name="omni-startup", daemon=True).start()
         self.reset_transcript()
-        self.term.enter(alt_screen=not self.regular, mouse=not self.regular)
+        self.term.enter(alt_screen=not self.regular, mouse=self.mouse)
         self.term.set_title(self.title or self.default_title())
         for m in self.initial_messages:
             self.submit(m)
@@ -965,7 +967,7 @@ class InteractiveApp:
             self.editor.set_text(Path(path).read_text(encoding="utf-8").rstrip("\n"))
         finally:
             os.unlink(path)
-            self.term.enter(alt_screen=not self.regular, mouse=not self.regular)
+            self.term.enter(alt_screen=not self.regular, mouse=self.mouse)
             self.prev_frame = []
             self.live_height = 0
 
