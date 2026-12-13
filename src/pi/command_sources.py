@@ -220,7 +220,11 @@ class CommandSources:
         if named:
             return sorted(named, key=CommandEntry.rank), False
         exact = [e for e in entries if e.qualified == token]
-        return exact[:1], bool(exact)
+        if exact:
+            return exact[:1], True
+        # skills are also runnable as plain `/<name>` (Claude Code style) when nothing else claims the name
+        bare = sorted((e for e in entries if e.kind == "skill" and e.name == f"skill:{token}"), key=CommandEntry.rank)
+        return bare, False
 
     def resolve(self, text: str, choose: Optional[Callable[[str, List[CommandEntry]], Optional[CommandEntry]]] = None,
                 kinds: Optional[set] = None) -> Resolution:

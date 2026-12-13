@@ -62,6 +62,27 @@ def _universal_roots(session: Any) -> List[Path]:
     return [r for r in roots if r.is_dir()]
 
 
+def skill_allowed(profile: Any, name: str, description: str = "") -> bool:
+    """Profile `skills_allow`: fnmatch patterns on the skill name; `desc:<text>` matches the description (substring)."""
+    import fnmatch
+    allow = profile.get("skills_allow") if isinstance(profile, dict) else None
+    if not isinstance(allow, list):
+        return True
+    for pat in map(str, allow):
+        if pat.startswith("desc:"):
+            if pat[5:].lower() in (description or "").lower():
+                return True
+        elif fnmatch.fnmatchcase(name.lower(), pat.lower()):
+            return True
+    return False
+
+
+def _skill_gate(s: Any, sk: Any) -> Optional[str]:
+    if not skill_allowed(getattr(s, "profile", None), sk.name, sk.description):
+        return "not in this profile's skills_allow"
+    return gate_reason(sk.frontmatter, config=_session_config(s))
+
+
 def _bundled_skill_roots(_session: Any) -> List[Path]:
     from ..profiles import PROJECT_ROOT
     d = PROJECT_ROOT / "skills"
@@ -427,7 +448,7 @@ CAPABILITIES = [
                "Oh My Pi and Codex, with their OS / binary / env / config gating and identity files.",
                "OpenClaw, Hermes, Agent Skills",
                skill_roots=_universal_roots,
-               skill_filter=lambda s, sk: gate_reason(sk.frontmatter, config=_session_config(s)),
+               skill_filter=_skill_gate,
                live_prompt=lambda s: format_identity_prompt(
                    load_identity_files(s.cwd, s.agent_dir, bool(getattr(s, "trusted", True)))),
                commands=_dispatch_commands),

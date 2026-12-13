@@ -1,0 +1,15 @@
+{
+  "name": "gamedev",
+  "extends": "pure",
+  "description": "Lean game development on claude-cli: Claude Code's own tools and subagents (scout, haiku-worker, sonnet-dev, opus-architect), plus Omni todo/checkpoint/task on Claude models only. No free-model groups, MCP, skills or templates.",
+  "accent": "#e0af68",
+  "tools": "read,bash,edit,write,grep,find,ls",
+  "context_files": true,
+  "capabilities": ["task", "todo", "checkpoint", "secrets"],
+  "model_roles": {
+    "smol": "claude-cli/haiku",
+    "task": "claude-cli/sonnet",
+    "slow": "claude-cli/opus"
+  },
+  "prompt_append": "Roles: Opus plans, reviews and builds hard systems; sonnet-dev implements; haiku-worker does JSON/content batches, builds and tests; scout reads and searches. Never use free/non-Claude models. Subagent reports: at most 200 words with file:line refs; anything longer goes to a file. Build and test only through the project's quiet wrapper scripts."
+}

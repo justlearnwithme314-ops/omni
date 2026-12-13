@@ -1,11 +1,13 @@
 {
   "name": "gamedev",
   "extends": "pure",
-  "description": "Lean game development on claude-cli: Claude Code's own tools and subagents (scout, haiku-worker, sonnet-dev, opus-architect), plus Omni todo/checkpoint/task on Claude models only. No free-model groups, MCP, skills or templates.",
+  "description": "Lean game development on claude-cli: Claude Code's own tools and subagents (scout, haiku-worker, sonnet-dev, opus-architect), plus Omni todo/checkpoint/task on Claude models only. No free-model groups, MCP or templates; only game-related skills are active.",
   "accent": "#e0af68",
   "tools": "read,bash,edit,write,grep,find,ls",
   "context_files": true,
-  "capabilities": ["task", "todo", "checkpoint", "secrets"],
+  "skills": true,
+  "skills_allow": ["gamedev-agentic", "*game*", "desc:game"],
+  "capabilities": ["task", "todo", "checkpoint", "secrets", "skills-universal"],
   "model_roles": {
     "smol": "claude-cli/haiku",
     "task": "claude-cli/sonnet",
