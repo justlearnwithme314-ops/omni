@@ -67,6 +67,54 @@ def git_branch(cwd: str) -> Optional[str]:
         cur = cur.parent
 
 
+def inline_update(prev: List[str], height: int, new_lines: List[str], frame: List[str]) -> str:
+    """Regular (inline) mode: what to write so the screen shows `new_lines` followed by the live `frame`.
+
+    The live area is the last `height` rows on screen, with the cursor on its last row; `prev` is what those rows show,
+    or empty when that is unknown (first draw, resize, theme change), which forces a clean redraw. Each of `new_lines` is
+    a finished full-width row ending in "\\r\\n" (plus anything to emit right after it, such as an inline image); they are
+    printed once, over the top of the live area, and scroll on into the terminal's own history.
+
+    Rows are overwritten in place and only when they changed; leftover rows are cleared last. Nothing is erased before it
+    is redrawn, so a spinner tick rewrites one row instead of blanking and repainting the whole area, which flickered."""
+    if not prev:
+        start = ("\r" + (f"\x1b[{height - 1}A" if height > 1 else "")) if height else ""
+        return start + "\x1b[J" + "".join(new_lines) + "\r\n".join(frame)
+    out: List[str] = []
+    cur = last = height - 1  # cursor row, and the lowest row on screen so far, counted from the top of the live area
+
+    def goto(row: int) -> None:
+        nonlocal cur
+        if row < cur:
+            out.append(f"\x1b[{cur - row}A")
+        elif row > cur:
+            out.append(f"\x1b[{row - cur}B")
+        out.append("\r")
+        cur = row
+
+    if new_lines:
+        goto(0)
+        out.extend(new_lines)
+        cur = len(new_lines)
+        last = max(last, cur)
+    for j, line in enumerate(frame):
+        r = len(new_lines) + j
+        if r > last:  # below everything on screen: a new row (the terminal scrolls when it has to)
+            goto(last)
+            out.append("\r\n" + line)
+            cur = last = r
+        elif r >= height or line != prev[r]:
+            goto(r)
+            out.append(line)
+    n = len(new_lines) + len(frame)
+    if n < height:  # the area got shorter: clear what is left of the old one below it
+        goto(n)
+        out.append("\x1b[J")
+    if out:
+        goto(max(0, n - 1))
+    return "".join(out)
+
+
 class Dialog:
     def __init__(self, kind: str, title: str, done: Callable[[Any], None], **kw: Any):
         self.kind, self.title, self.done = kind, title, done
@@ -1370,10 +1418,12 @@ class InteractiveApp:
                 live.extend(b.lines(inner, ctx))
             except Exception as e:
                 live.append(f"[render error in {b.kind}: {e}]")
+        reset = ""
         if self.committed > len(stable):  # transcript was reset (/new, /resume, /tree): start a fresh screen
             self.committed = 0
-            self.term.write("\x1b[2J\x1b[H")
+            reset = "\x1b[2J\x1b[H"
             self.live_height = 0
+            self.prev_frame = []
         new_lines = stable[self.committed:]
         editor = self.render_editor(W)
         above = [l for key, (lines, o) in self.widgets.items() if (o or {}).get("placement") not in ("belowEditor", "footer", "header")
@@ -1393,21 +1443,20 @@ class InteractiveApp:
             frame = [""] * (dh - len(frame)) + frame
             frame = self.overlay_dialog(frame, self.dialogs[-1], W, dh)
         frame, _ = inline_images.extract([pad(l, W) + RESET for l in frame])
-        out: List[str] = []
-        if self.live_height:
-            out.append("\r" + (f"\x1b[{self.live_height - 1}A" if self.live_height > 1 else ""))
-        out.append("\x1b[J")
+        frame = frame[-H:]  # rows pushed off the top could not be reached again to redraw them
+        rows: List[str] = []
         for line in new_lines:  # finished output goes to the terminal's scrollback once
             clean, placements = inline_images.extract(["  " + pad(line, inner)])
-            out.append(clean[0] + RESET + "\r\n")
+            rows.append(pad(clean[0] + RESET, W) + "\r\n")  # full width: it may land on a row the live area used
             if placements and self.image_protocol:
-                out.append(self._inline_image_now(list(placements)[0]))
+                rows[-1] += self._inline_image_now(list(placements)[0])
         self.committed = len(stable)
-        out.append("\r\n".join(frame))
+        out = reset + inline_update(self.prev_frame, self.live_height, rows, frame)
         self.live_height = len(frame)
-        self.term.write("\x1b[?2026h" + "".join(out) + "\x1b[?2026l")
-        self.term.flush()
         self.prev_frame = frame
+        if out:
+            self.term.write("\x1b[?2026h" + out + "\x1b[?2026l")
+            self.term.flush()
 
     def _inline_image_now(self, iid: int) -> str:
         """Regular mode: draw an image at the cursor (the rows reserved after it scroll with the text)."""
