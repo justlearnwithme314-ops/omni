@@ -379,6 +379,7 @@ class TestOmpTools(ParityCase):
             ("seance", ""),
             ("skills", ""),
             ("agents", ""),
+            ("agents", "named"),
             ("shake", "elide"),
             ("unpin", "all"),
             ("clear", ""),

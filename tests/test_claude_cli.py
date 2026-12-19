@@ -37,10 +37,32 @@ def turn(prompt):
     if "FAIL-LOGIN" in prompt:
         sys.stderr.write("Invalid API key - please run /login\n"); sys.stderr.flush(); sys.exit(1)
     out({"type": "system", "subtype": "init", "session_id": sid, "tools": ["Read", "Bash"]})
+    if "PAUSE" in prompt:
+        import time; time.sleep(1.5)
     if "SLOW" in prompt:
         import time; time.sleep(60)
     if "ERROR-RESULT" in prompt:
         out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "tool denied", "session_id": sid}); return
+    if "ACTIVITY" in prompt:            # what Omni shows of a turn: status, tools with results, a subagent
+        out({"type": "system", "subtype": "status", "status": "requesting", "session_id": sid})
+        out({"type": "system", "subtype": "task_summary", "detail": "Building the game", "session_id": sid})
+        out({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "a1"}}})
+        out({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}})
+        out({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "I should build first."}}})
+        out({"type": "stream_event", "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "Bash"}}})
+        out({"type": "assistant", "message": {"id": "a1", "content": [{"type": "thinking", "thinking": "I should build first."},
+             {"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "make\n  -j8"}}]}})
+        out({"type": "control_request", "request_id": "cr1", "request": {"subtype": "hook_callback"}})
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "is_error": True,
+             "content": "\nmake: *** No rule to make target\nmore"}]}})
+        out({"type": "assistant", "message": {"id": "a2", "content": [{"type": "tool_use", "id": "g1", "name": "Agent", "input": {"description": "find the map loader"}}]}})
+        out({"type": "assistant", "parent_tool_use_id": "g1", "message": {"id": "s1", "content": [{"type": "text", "text": "Looking at the loader."},
+             {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "map.c"}}]}})
+        out({"type": "user", "parent_tool_use_id": "g1", "message": {"content": [{"type": "tool_result", "tool_use_id": "r1", "content": "code"}]}})
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "g1", "content": "map.c:10"}]}})
+        out({"type": "assistant", "message": {"id": "a3", "content": [{"type": "text", "text": "The loader is in map.c:10."}]}})
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "The loader is in map.c:10.", "session_id": sid,
+             "usage": {"input_tokens": 1, "output_tokens": 1}}); return
     if "MULTI" in prompt:              # three API calls in one turn: the totals count the context three times
         out({"type": "assistant", "message": {"id": "c3", "content": [{"type": "text", "text": "done"}],
              "usage": {"input_tokens": 2, "cache_read_input_tokens": 120000, "cache_creation_input_tokens": 500, "output_tokens": 40}}})
@@ -60,6 +82,7 @@ def turn(prompt):
         out({"type": "stream_event", "event": {"type": "message_stop"}})
     out({"type": "result", "subtype": "success", "is_error": False, "result": "The file says hello.", "session_id": sid,
          "usage": {"input_tokens": 12, "output_tokens": 7, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 0}})
+    out({"type": "system", "subtype": "task_summary", "detail": None, "session_id": sid})   # trails every real result
 def compact():
     out({"type": "system", "subtype": "init", "session_id": sid})
     if "--disable-slash-commands" in args:
@@ -71,7 +94,12 @@ def compact():
 if "--input-format" in args:           # kept open: one JSON message per line until stdin closes
     for line in sys.stdin:
         if line.strip():
-            c = json.loads(line)["message"]["content"]
+            d = json.loads(line)
+            if d.get("type") == "control_response":   # Omni's answer to a control_request
+                with log.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({"control_response": d["response"]}) + "\n")
+                continue
+            c = d["message"]["content"]
             compact() if isinstance(c, str) and c.startswith("/compact") else turn(c)
 else:
     turn(sys.stdin.read())
@@ -343,7 +371,8 @@ class TestClaudeCli(Round):
         for level, effort in (("high", "high"), ("max", "max"), ("minimal", "low"), ("xhigh", "xhigh")):
             args = claude_cli.build_args("sonnet", {}, None, level)
             self.assertEqual(args[args.index("--effort") + 1], effort)
-        self.assertNotIn("--effort", claude_cli.build_args("sonnet", {}, None, "off"))
+        off = claude_cli.build_args("sonnet", {}, None, "off")      # Claude Code cannot turn thinking off: least effort
+        self.assertEqual(off[off.index("--effort") + 1], "low")
         self.assertNotIn("--effort", claude_cli.build_args("sonnet", {}, None, None))
         s = self.session_with()
         s.set_thinking_level("high")
@@ -356,11 +385,15 @@ class TestClaudeCli(Round):
         for flag in ("--disable-slash-commands", "--strict-mcp-config"):
             self.assertIn(flag, args)
         self.assertEqual(args[args.index("--tools") + 1], "Bash,Read,Edit,Write,Glob,Grep,Agent")
-        self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"disableAllHooks": True})
+        self.assertEqual(json.loads(args[args.index("--settings") + 1]), {"disableAllHooks": True, "showThinkingSummaries": True})
         self.assertEqual(claude_cli.build_env({"minimal": True}, {})["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1")
+        kept = claude_cli.build_env({"minimal": True, "claudeMd": True}, {})          # minimal, with the project's CLAUDE.md
+        self.assertNotIn("CLAUDE_CODE_DISABLE_CLAUDE_MDS", kept)
+        self.assertEqual(kept["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
         plain = claude_cli.build_args("sonnet", {}, None)
-        for flag in ("--disable-slash-commands", "--strict-mcp-config", "--tools", "--settings"):
+        for flag in ("--disable-slash-commands", "--strict-mcp-config", "--tools"):
             self.assertNotIn(flag, plain)
+        self.assertEqual(json.loads(plain[plain.index("--settings") + 1]), {"showThinkingSummaries": True})    # thinking text, not empty blocks
         self.assertNotIn("CLAUDE_CODE_DISABLE_CLAUDE_MDS", claude_cli.build_env({}, {}))
 
     def test_tools_settings_and_env_options(self):
@@ -369,7 +402,7 @@ class TestClaudeCli(Round):
         listed = claude_cli.build_args("haiku", {"tools": ["Read", "Grep"]}, None)
         self.assertEqual(listed[listed.index("--tools") + 1], "Read,Grep")
         merged = claude_cli.build_args("haiku", {"minimal": True, "settings": {"model": "x", "disableAllHooks": False}}, None)
-        self.assertEqual(json.loads(merged[merged.index("--settings") + 1]), {"model": "x", "disableAllHooks": False})  # yours wins
+        self.assertEqual(json.loads(merged[merged.index("--settings") + 1]), {"model": "x", "disableAllHooks": False, "showThinkingSummaries": True})  # yours wins
         sp = claude_cli.build_args("haiku", {"systemPrompt": "Only code."}, None)
         self.assertEqual(sp[sp.index("--system-prompt") + 1], "Only code.")
         env = claude_cli.build_env({"env": {"MY_FLAG": 1}, "compactWindow": 0, "bashOutputChars": 0, "mcpOutputTokens": 0,
@@ -433,7 +466,7 @@ class TestClaudeCli(Round):
         self.assertEqual(cmd[1:], ["/c", str(self.exe)])
         s = self.session_with(minimal=True)
         s.prompt("hi")
-        self.assertEqual(json.loads(self.calls()[0]["settings"].removeprefix("FILE:")), {"disableAllHooks": True})
+        self.assertEqual(json.loads(self.calls()[0]["settings"].removeprefix("FILE:")), {"disableAllHooks": True, "showThinkingSummaries": True})
 
 
 
@@ -513,6 +546,123 @@ class TestPermissionCommand(CapCase):
         self.run_cmd(s, "dontAsk")
         cfg = json.loads((Path(s.agent_dir) / "settings.json").read_text(encoding="utf-8"))["claudeCli"]
         self.assertEqual(cfg, {"path": "C:/x/claude.cmd", "allowedTools": ["Read"], "permissionMode": "dontAsk"})
+
+
+class TestClaudeCliVisibility(Round):
+    """What Omni shows while Claude Code works: its reasoning, each tool with its outcome, subagents, and activity."""
+
+    def test_tools_results_subagents_and_activity(self):
+        s = self.session_with()
+        acts = []
+        s.subscribe(lambda ev: acts.append(ev["assistantMessageEvent"]["activity"]) if ev.get("type") == "message_update"
+                    and (ev.get("assistantMessageEvent") or {}).get("type") == "activity" else None)
+        s.prompt("ACTIVITY please")
+        m = self.assistant(s)
+        thoughts = "".join(b.get("thinking", "") for b in m["content"] if b["type"] == "thinking")
+        texts = [b["text"] for b in m["content"] if b["type"] == "text"]
+        self.assertEqual(texts, ["The loader is in map.c:10."])                   # a subagent's words are not the answer
+        self.assertIn("I should build first.\n▸ Bash: make -j8  ✗ ", thoughts)   # its result on the tool's own line
+        self.assertIn("make: *** No rule to make target", thoughts)              # first line of the error
+        self.assertIn("▸ Agent(general): find the map loader\n", thoughts)
+        self.assertIn("  ↳ Looking at the loader.\n  ↳ ▸ Read: map.c  ✓ ", thoughts)  # the subagent, indented
+        self.assertIn("· 1 line\n", thoughts)                                    # what the tool returned
+        phases = [a["phase"] for a in acts]
+        for want in ("requesting", "thinking", "preparing", "tool"):
+            self.assertIn(want, phases)
+        self.assertTrue(any(a["tool"].startswith("Bash: make") and a["toolSince"] for a in acts))
+        self.assertTrue(any(a["summary"] == "Building the game" for a in acts))
+        self.assertEqual(acts[-1]["tools"], 0)                                   # nothing left running
+        answered = [c["control_response"] for c in self.calls() if "control_response" in c]
+        self.assertEqual([(a["request_id"], a["subtype"]) for a in answered], [("cr1", "error")])   # never left waiting
+        self.assertIn("--forward-subagent-text", self.calls()[0]["args"])
+
+    def test_profile_claude_settings_and_unbridged_context_tools(self):
+        (self.profiles / "tgame.json").write_text(json.dumps({
+            "name": "tgame", "extends": "lean", "capabilities": ["todo", "checkpoint", "task"],
+            "claudeCli": {"omniTools": ["todo", "checkpoint"], "agents": {"dev": {"description": "d", "prompt": "p"}}}}))
+        s = self.session(profile="tgame", model="claude-cli/haiku")
+        s.settings.get = (lambda orig: (lambda k, d=None: {"path": str(self.exe), "agents": {"mine": {"description": "m", "prompt": "q"}}}
+                                        if k == "claudeCli" else orig(k, d)))(s.settings.get)
+        cc = s.claude_cli_settings()
+        self.assertEqual(cc["path"], str(self.exe))                              # settings.json still applies
+        self.assertEqual(set(cc["agents"]), {"dev", "mine"})                     # both sets of subagents
+        self.assertEqual([t.name for t in s.claude_bridged_tools()], ["todo"])   # checkpoint edits only Omni's copy
+        s.prompt("hi")
+        args = self.calls()[0]["args"]
+        agents = args[args.index("--agents") + 1]
+        agents = json.loads(Path(agents).read_text(encoding="utf-8") if os.path.isfile(agents) else agents)
+        self.assertEqual(set(agents), {"scout", "dev", "mine"})
+
+    def test_steering_goes_into_the_running_turn(self):
+        import threading, time
+        s = self.session_with()
+        th = threading.Thread(target=s.prompt, args=("PAUSE one",))
+        th.start()
+        for _ in range(100):                       # until the turn is running
+            if s.is_streaming and claude_cli._LIVE.get(str(s.sessions.session_id)) and \
+                    claude_cli._LIVE[str(s.sessions.session_id)].in_turn:
+                break
+            time.sleep(0.05)
+        self.assertTrue(s.steer("also two"))       # written to claude now, not queued for later
+        self.assertEqual(s.steer_queue, [])
+        th.join(60)
+        first, second = self.calls()[:2]
+        self.assertEqual((first["prompt"], second["prompt"]), ("PAUSE one", "also two"))
+        self.assertEqual(first["pid"], second["pid"])
+        m = self.assistant(s)
+        thoughts = "".join(b.get("thinking", "") for b in m["content"] if b["type"] == "thinking")
+        self.assertIn("↪ continuing with your message", thoughts)   # the turn it started belongs to this answer
+        roles = [(e["message"]["role"], e["message"].get("steered")) for e in s.sessions.entries if e["type"] == "message"]
+        self.assertEqual(roles[-2:], [("user", True), ("assistant", None)])
+        s.prompt("three")                          # nothing left over: the next message gets its own answer
+        self.assertEqual(self.calls()[-1]["prompt"], "three")
+        self.assertEqual(len(self.calls()), 3)
+
+    def test_steering_without_a_running_turn_is_queued(self):
+        s = self.session_with()
+        events = []
+        s.subscribe(lambda ev: events.append(ev) if ev.get("type") == "queue_update" else None)
+        self.assertFalse(s.steer("later"))
+        self.assertEqual(len(s.steer_queue), 1)
+        self.assertEqual(len(s._take_steering()), 1)
+        self.assertEqual(events[-1]["steering"], 0)                 # the window's count goes back down
+
+    def test_the_plan_is_shown_step_by_step(self):
+        from src.pi.ai.stream import _Builder
+        b = _Builder({"id": "x"})
+        f = claude_cli._Feed(b, "")
+        todos = [{"content": "Read the loader", "status": "in_progress", "activeForm": "Reading the loader"},
+                 {"content": "Write tests", "status": "pending"}, {"content": "Ship", "status": "pending"}]
+        evs = f.tool_start({"type": "tool_use", "id": "p1", "name": "TodoWrite", "input": {"todos": todos}}, False)
+        first = b.content[-1]["thinking"]
+        self.assertIn("☰ plan 0/3 done\n   ▸ 1. Read the loader\n   ☐ 2. Write tests\n   ☐ 3. Ship\n", first)
+        self.assertEqual(evs[-1]["activity"]["plan"][0]["status"], "in_progress")
+        f.tool_end({"tool_use_id": "p1", "content": "ok"})
+        todos[0]["status"], todos[1]["status"] = "completed", "in_progress"
+        f.tool_start({"type": "tool_use", "id": "p2", "name": "TodoWrite", "input": {"todos": todos}}, False)
+        self.assertIn("☰ plan 1/3 done · ✓ Read the loader · now step 2: Write tests\n", b.content[-1]["thinking"])
+        f.tool_start({"type": "tool_use", "id": "p3", "name": "mcp__omni__todo",            # Omni's todo, merged by id
+                      "input": {"todos": [{"id": "a", "content": "One", "status": "in_progress"}]}}, False)
+        self.assertEqual([t["content"] for t in f.plan], ["One"])
+
+    def test_tool_lines_say_what_each_call_does(self):
+        L = claude_cli._tool_label
+        cwd = os.path.abspath("proj")
+        self.assertEqual(L({"name": "Read", "input": {"file_path": os.path.join(cwd, "src", "a.c"), "offset": 10, "limit": 5}}, cwd),
+                         "Read: src/a.c:10-14")
+        self.assertEqual(L({"name": "Edit", "input": {"file_path": "a.c", "old_string": "x\ny", "new_string": "z"}}), "Edit: a.c (−2 +1 lines)")
+        self.assertEqual(L({"name": "Bash", "input": {"command": "make\n -j8", "description": "Build"}}), "Bash: make -j8  — Build")
+        self.assertEqual(L({"name": "Grep", "input": {"pattern": "load", "path": "src", "glob": "*.c"}}), "Grep: /load/ in src glob=*.c")
+        self.assertEqual(L({"name": "mcp__omni__todo", "input": {}}), "omni todo")
+        self.assertEqual(claude_cli._result_text({"content": "Exit code 2\nmake: no rule"}), "Exit code 2 · make: no rule")
+        self.assertEqual(claude_cli._result_stats("Bash", {"content": "a\nb\n"}), "2 lines of output")
+
+    def test_shipped_gamedev_profile_defines_the_subagents_it_names(self):
+        prof = json.loads((ROOT / "profiles" / "gamedev.json").read_text(encoding="utf-8"))
+        agents = prof["claudeCli"]["agents"]
+        for name in ("sonnet-dev", "haiku-worker", "opus-architect"):
+            self.assertIn(name, prof["prompt_append"])
+            self.assertTrue(agents[name]["description"] and agents[name]["prompt"] and agents[name]["model"])
 
 
 import unittest.mock  # noqa: E402

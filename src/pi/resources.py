@@ -14,7 +14,7 @@ CONFIG_DIR = ".pi"
 CONTEXT_CANDIDATES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.local.md", "CLAUDE.MD"]
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
-    "defaultThinkingLevel": "medium",
+    "defaultThinkingLevel": "off",
     "steeringMode": "one-at-a-time",
     "followUpMode": "one-at-a-time",
     "doubleEscapeAction": "tree",

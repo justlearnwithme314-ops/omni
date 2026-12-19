@@ -612,7 +612,7 @@ class AgentSession:
         if not m:
             m = self._first_authenticated_model()
         self.model = m
-        level = (m or {}).get("_thinking") or self.opts.thinking or ctx.get("thinkingLevel") or self.settings.get("defaultThinkingLevel", "medium")
+        level = (m or {}).get("_thinking") or self.opts.thinking or ctx.get("thinkingLevel") or self.settings.get("defaultThinkingLevel", "off")
         self.thinking_level = clamp_thinking(m, level)
         patterns = self.settings.get("enabledModels") or []
         self.scoped_models = [x for x in (self.registry.resolve(p) for p in patterns) if x] if patterns else []
@@ -880,15 +880,54 @@ class AgentSession:
         finally:
             self.emit("ui_prompt_end", {"source": source}, to_ui=False)
 
-    def steer(self, text: str) -> None:
-        with self._lock:
-            self.steer_queue.append({"role": "user", "content": self.expand_input(text), "timestamp": now_ms()})
-        self._notify({"type": "queue_update", "steering": len(self.steer_queue), "followUp": len(self.follow_queue)})
+    def steer(self, text: str) -> bool:
+        """Steer the running work. With a claude-cli model the message goes straight into the running Claude Code
+        turn, which reads it after its current step and carries on; True then. Otherwise (False) it waits in the
+        steering queue for the end of the current step - with other models, the next tool result."""
+        if self.is_streaming and (self.model or {}).get("api") == "claude-cli":
+            from .ai.claude_cli import steer_live
+            content = self.expand_input(text)
+            if steer_live(str(self.sessions.session_id), content):
+                # in the transcript and the session now; the next request sends only what comes after the answer
+                self._append_message({"role": "user", "content": content, "timestamp": now_ms(), "steered": True})
+                return True
+        self._enqueue(self.steer_queue, text)
+        return False
 
     def follow_up(self, text: str) -> None:
+        self._enqueue(self.follow_queue, text)
+
+    def _enqueue(self, queue: List[Dict[str, Any]], text: str) -> None:
         with self._lock:
-            self.follow_queue.append({"role": "user", "content": self.expand_input(text), "timestamp": now_ms()})
+            queue.append({"role": "user", "content": self.expand_input(text), "timestamp": now_ms()})
+        self._notify_queue()
+
+    def _notify_queue(self) -> None:
         self._notify({"type": "queue_update", "steering": len(self.steer_queue), "followUp": len(self.follow_queue)})
+
+    def _take_steering(self) -> List[Dict[str, Any]]:
+        items = self._take(self.steer_queue, self.settings.get("steeringMode", "one-at-a-time"))
+        if items:
+            self._notify_queue()        # the window's "queued" count goes down as the message is sent
+        return items
+
+    def _take_queued(self) -> List[Dict[str, Any]]:
+        """The next queued message(s): steering first, then follow-ups."""
+        items = (self._take(self.steer_queue, self.settings.get("steeringMode", "one-at-a-time"))
+                 or self._take(self.follow_queue, self.settings.get("followUpMode", "one-at-a-time")))
+        if items:
+            self._notify_queue()
+        return items
+
+    def send_queued(self) -> None:
+        """Start a run with what is still queued, once nothing is running (the window calls this when a run has
+        settled, for a message it queued after the run's last check)."""
+        with self._lock:
+            if self.is_streaming:
+                return
+            items = self._take_queued()
+        if items:
+            threading.Thread(target=self.run, args=(items,), daemon=True, name="pi-agent").start()
 
     def dequeue_all(self) -> List[str]:
         with self._lock:
@@ -971,7 +1010,7 @@ class AgentSession:
                     break
                 if self._should_compact():
                     self.compact(reason="threshold")
-                follow = self._take(self.follow_queue, self.settings.get("followUpMode", "one-at-a-time"))
+                follow = self._take_queued()     # steering that arrived after the last turn, then follow-ups
                 if not follow:
                     break
                 for m in follow:
@@ -986,6 +1025,8 @@ class AgentSession:
                 self.signal = None
             self._idle.set()
             self.emit("agent_settled", {"outcome": outcome})
+            if outcome == "completed":    # queued while this run was finishing: send it now, not with your next message
+                self.send_queued()
 
     def _append_message(self, m: Dict[str, Any]) -> Dict[str, Any]:
         self.emit("message_start", {"message": m})
@@ -1029,7 +1070,7 @@ class AgentSession:
                     self._append_message(tr)
                     results.append(tr)
                 done_ids.update(c["id"] for c in batch)
-                steer = self._take(self.steer_queue, self.settings.get("steeringMode", "one-at-a-time"))
+                steer = self._take_steering()
                 if steer:
                     for rest in calls:
                         if rest["id"] not in done_ids:
@@ -1049,7 +1090,7 @@ class AgentSession:
                 if self._should_compact():
                     self.compact(reason="threshold")
                 continue
-            steer = self._take(self.steer_queue, self.settings.get("steeringMode", "one-at-a-time"))
+            steer = self._take_steering()
             if steer:
                 for m in steer:
                     self._append_message(m)
@@ -1143,7 +1184,7 @@ class AgentSession:
         """/compact with a claude-cli model compacts the Claude Code session itself (Omni's copy only mirrors it)."""
         from .ai.claude_cli import compact_session
         before = int(self.context_usage().get("tokens") or 0)
-        options = {"cwd": self.cwd, "claudeCli": self.settings.get("claudeCli") or {},
+        options = {"cwd": self.cwd, "claudeCli": self.claude_cli_settings(),
                    "sessionKey": self.sessions.session_id, "agentDir": str(self.agent_dir)}
         try:
             if not compact_session(self.model, options, instructions):
@@ -1165,11 +1206,23 @@ class AgentSession:
             text += "\n\nOmni's tools named here are available to you as mcp__omni__<name> (for example mcp__omni__todo)."
         return text
 
+    def claude_cli_settings(self) -> Dict[str, Any]:
+        """claudeCli settings for this session: the profile's own "claudeCli" defaults (its subagents, which Omni tools
+        to offer ...) under settings.json's, which win key by key; "agents" from both are combined."""
+        user = self.settings.get("claudeCli") or {}
+        prof = (self.profile or {}).get("claudeCli") or {}
+        if not isinstance(prof, dict) or not prof:
+            return dict(user) if isinstance(user, dict) else {}
+        out = {**prof, **(user if isinstance(user, dict) else {})}
+        if isinstance(prof.get("agents"), dict) and isinstance(user.get("agents"), dict):
+            out["agents"] = {**prof["agents"], **user["agents"]}
+        return out
+
     def claude_bridged_tools(self) -> List[ToolDef]:
         """The active profile's Omni tools that Claude Code (claude-cli models) gets as mcp__omni__<name>.
         claudeCli.omniTools: true (default) = all of them, false = none, or a list of names."""
         from .ai.claude_cli import NOT_BRIDGED
-        cfg = (self.settings.get("claudeCli") or {}).get("omniTools", True)
+        cfg = self.claude_cli_settings().get("omniTools", True)
         if cfg is False:
             return []
         wanted = {str(n) for n in cfg} if isinstance(cfg, list) else None
@@ -1296,7 +1349,7 @@ class AgentSession:
                 if model.get("api") == "google-antigravity":  # the Cloud Code project found at sign-in
                     options["projectId"] = self.auth.credential_extra(model["provider"]).get("projectId")
                 elif model.get("api") == "claude-cli":  # Claude Code runs in this session's folder, with its settings
-                    options.update({"cwd": self.cwd, "claudeCli": self.settings.get("claudeCli") or {},
+                    options.update({"cwd": self.cwd, "claudeCli": self.claude_cli_settings(),
                                     "sessionKey": self.sessions.session_id, "agentDir": str(self.agent_dir),
                                     "claudeTools": _ClaudeToolBridge(self), "claudeAppendPrompt": self.claude_prompt_append(),
                                     "claudeControl": _ClaudeControl(self), "addDirs": list(getattr(self, "_extra_dirs", []) or [])})
@@ -1784,7 +1837,7 @@ class AgentSession:
     def set_model(self, model: Dict[str, Any]) -> None:
         prev = self.model
         self.model = model
-        new_level = clamp_thinking(model, self.thinking_level if self.thinking_level != "off" else self.settings.get("defaultThinkingLevel", "medium"))
+        new_level = clamp_thinking(model, self.thinking_level if self.thinking_level != "off" else self.settings.get("defaultThinkingLevel", "off"))
         if new_level != self.thinking_level:
             self.set_thinking_level(new_level)
         self.sessions.append_model_change(model["provider"], model["id"])
@@ -1973,7 +2026,7 @@ class AgentSession:
                 fallback.get("_thinking")
                 or self.opts.thinking
                 or self.thinking_level
-                or self.settings.get("defaultThinkingLevel", "medium")
+                or self.settings.get("defaultThinkingLevel", "off")
             )
             self.thinking_level = clamp_thinking(fallback, level)
 

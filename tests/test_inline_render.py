@@ -207,7 +207,9 @@ class RegularModeAppTests(unittest.TestCase):
         b.streaming, app.current, app.working, app.show_thinking = True, b, True, True
         app.blocks.append(b)
         app.render()
-        self.assertIn("sleep 60 #59", app.term.take())
+        first = app.term.take()
+        self.assertIn("sleep 60 #59", first)
+        self.assertIn("sleep 60 #0", first)    # the finished head reaches the scrollback while the turn still runs
         for _ in range(3):
             time.sleep(0.11)  # next spinner frame
             app.render()
@@ -218,8 +220,30 @@ class RegularModeAppTests(unittest.TestCase):
         b.streaming, app.current, app.working = False, None, False
         b.touch()
         app.render()
-        self.assertIn("sleep 60 #0", app.term.take())  # the whole block goes to scrollback once it is done
+        app.term.take()
         self.assertEqual(app.committed, len(b.lines(app.width - 4, app.render_ctx())))
+
+
+    def test_status_bar_shows_elapsed_time_and_the_running_tool(self):
+        from src.pi.agent import SessionOptions
+        from src.pi.tui.app import InteractiveApp
+        from src.pi.tui.text import strip
+        app = InteractiveApp(SessionOptions(cwd=tempfile.mkdtemp(), model="faux/faux-1", no_extensions=True,
+                                            agent_dir=tempfile.mkdtemp()))
+        now = time.time()
+        app.working, app.run_started, app.last_event_at = True, now - 83, now - 1
+        app.activity = {"phase": "tool", "tool": "Bash: make -j8", "toolSince": now - 45, "tools": 2, "summary": "Building"}
+        line = strip(app.working_status(now))
+        self.assertIn("working 1m23s", line)
+        self.assertIn("▸ Bash: make -j8 45s +1 more", line)
+        self.assertIn("Building", line)
+        app.activity, app.last_event_at = {"phase": "requesting", "since": now - 40, "tool": ""}, now - 40
+        line = strip(app.working_status(now))
+        self.assertIn("waiting for the model 40s", line)
+        self.assertIn("no output for 40s", line)                     # quiet with no tool running: say so
+        app.activity = None
+        app.running_tools = {"t1": ("$ npm test", now - 5)}           # Omni's own tools (other models)
+        self.assertIn("▸ $ npm test 5s", strip(app.working_status(now)))
 
 
 if __name__ == "__main__":

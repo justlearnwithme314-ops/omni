@@ -70,8 +70,8 @@ OMNI_EXTRAS: List[Tuple[str, str, Optional[str]]] = [
     ("retry", "Send your last message again", None),
     ("btw", "Ask a side question about this conversation without adding it to the history", "<question>"),
     ("handoff", "Summarise this session and continue in a fresh one", "[what to focus on]"),
-    ("agents", "Live status of all subagents (Omni task + Claude CLI); /agents show <id|main> for a transcript tail",
-     "[show <id|main>]"),
+    ("agents", "Live status of all subagents (Omni task + Claude CLI); /agents show <id|main> for a transcript tail; "
+               "/agents named lists the named subagents", "[show <id|main> | named]"),
     ("loop", "Run a prompt several times in a row (stops on interrupt or when the reply contains DONE)", "<times> <prompt>"),
     ("commands", "Command sources: pick which extension/prompt/skill a duplicate /command runs, rename prefixes",
      "[list|conflicts|prefer <name> <prefix:name>|prefix <source> <new>|reset]"),
@@ -978,6 +978,13 @@ class Commands:
 
     def cmd_agents(self, args: str) -> None:
         parts = args.split()
+        if parts and parts[0] == "named":       # the named subagents task(agent=...) can run (agent .md files)
+            from .caps import task as task_mod
+            agents = task_mod.discover_agents(self.s)
+            self.port.notify("\n".join(
+                f"- {name}: {a['description'] or '(no description)'}" + (f" [model={a['model']}]" if a.get("model") else "")
+                for name, a in sorted(agents.items())) or "No named agents found.", "info")
+            return
         if not (parts and parts[0] in ("show", "list")) and "--text" not in parts and hasattr(self.port, "open_agents"):
             self.port.open_agents()     # interactive picker + live transcript (TUI only)
             return

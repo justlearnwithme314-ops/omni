@@ -28,7 +28,7 @@ from ..commands import Commands, copy_to_clipboard
 from ..session import bash_execution_to_text
 from ..tools.search import walk_files
 from .blocks import (AssistantBlock, BashBlock, Block, CustomBlock, LinesBlock, NoticeBlock, RenderCtx, SummaryBlock, ToolBlock,
-                     UserBlock, WelcomeBlock, panel, spinner_frame, text_of)
+                     UserBlock, WelcomeBlock, panel, spinner_frame, text_of, tool_summary)
 from .editor import Editor
 from .term import Key, Terminal
 from .text import BOLD, DIM, ITALIC, RESET, bg, fg, gradient, pad, strip, truncate, width, wrap
@@ -171,6 +171,11 @@ class InteractiveApp:
         self.title: Optional[str] = None
         self.queue_counts = (0, 0)
         self.retry_note: Optional[str] = None
+        self.run_started = 0.0                              # when the current run began (status bar timer)
+        self.last_event_at = 0.0                            # the agent's last sign of life during a run
+        self.activity: Optional[Dict[str, Any]] = None      # claude-cli: what Claude Code is doing right now
+        self.running_tools: Dict[str, Tuple[str, float]] = {}   # Omni's own tools running now: id -> (label, start)
+        self.plan: List[Dict[str, Any]] = []                # the agent's plan (todo / TodoWrite): content, status
         self.prev_frame: List[str] = []
         self.dirty = True
         self.quit_flag = False
@@ -653,10 +658,28 @@ class InteractiveApp:
         if t == "session_shutdown" and ev.get("reason") == "reload":
             self.clear_extension_ui()
             return
+        now = time.time()
+        if getattr(self, "working", False):
+            self.last_event_at = now
         if t == "agent_start":
             self.working = True
+            self.run_started = self.last_event_at = now
+            self.activity = None
+            self.running_tools.clear()
         elif t == "agent_settled":
             self.working = False
+            self.activity = None
+            self.running_tools.clear()
+            if s.steer_queue or s.follow_queue:
+                if ev.get("outcome", "completed") == "completed":   # queued while the run was ending: send it now
+                    self.in_worker(s.send_queued, name="pi-agent")
+                else:                                # stopped or failed: back to the editor, to send or change
+                    texts = s.dequeue_all()
+                    if texts:
+                        rest = self.editor.text
+                        self.editor.set_text("\n\n".join(texts + ([rest] if rest.strip() else [])))
+                        self.notify(f"{len(texts)} queued message{'s' * (len(texts) != 1)} put back in the editor "
+                                    "(the run did not finish) - enter sends", "info")
             self.working_message = None
             self.retry_note = None
             if self.current:
@@ -681,18 +704,43 @@ class InteractiveApp:
                 else:
                     self._block_for_message(m, {}, final=True)
             elif role in ("user", "custom"):
-                self._block_for_message(m, {}, final=True)
+                cur = self.current
+                if role == "user" and cur is not None and cur.streaming:
+                    # steering delivered mid-answer: what was written so far stays above it, the rest goes below
+                    content = [dict(b) for b in cur.message.get("content") or []]
+                    cur.message = dict(cur.message, content=content)
+                    cur.streaming = False
+                    cur.touch()
+                    self._block_for_message(m, {}, final=True)
+                    nxt = AssistantBlock(dict(cur.message))
+                    last = content[-1] if content else {}
+                    body = str(last.get("thinking") or last.get("text") or "")
+                    # an unfinished thinking line (a tool still running) is repeated below, where its result lands
+                    cut = body.rfind("\n") + 1 if last.get("type") == "thinking" and not body.endswith("\n") else len(body)
+                    nxt.offset = (len(content), cut)
+                    nxt.streaming = True
+                    self.blocks.append(nxt)
+                    self.current = nxt
+                else:
+                    self._block_for_message(m, {}, final=True)
                 self.scroll = 0
         elif t in ("message_update", "message_end"):
+            aev = ev.get("assistantMessageEvent") or {}
+            if t == "message_update" and aev.get("type") == "activity":   # status bar only; the message is unchanged
+                self.activity = aev.get("activity") if isinstance(aev.get("activity"), dict) else None
+                if self.activity and self.activity.get("plan"):
+                    self.plan = list(self.activity["plan"])
+                return
             m = ev["message"]
             if m.get("role") == "assistant" and self.current is not None:
                 self.current.message = dict(m, content=[dict(b) for b in m.get("content") or []])
                 if t == "message_end":
                     self.current.streaming = False
                 self.current.touch()
-                renderers = {n: tl.has_renderer for n, tl in s.all_tools().items()}
-                for b in m.get("content") or []:
-                    if b.get("type") == "toolCall" and b["id"] not in self.tool_blocks:
+                new_calls = [b for b in m.get("content") or [] if b.get("type") == "toolCall" and b["id"] not in self.tool_blocks]
+                if new_calls:                      # (all_tools() is not cheap: not for every streamed piece)
+                    renderers = {n: tl.has_renderer for n, tl in s.all_tools().items()}
+                    for b in new_calls:
                         tb = ToolBlock(b["id"], b["name"], b.get("arguments") or {}, renderers.get(b["name"], False))
                         self.tool_blocks[b["id"]] = tb
                         self.blocks.append(tb)
@@ -708,12 +756,14 @@ class InteractiveApp:
             tb.args = ev.get("args") or tb.args
             tb.started = time.time()
             tb.touch()
+            self.running_tools[ev["toolCallId"]] = (tool_summary(ev["toolName"], tb.args, s.cwd), tb.started)
         elif t == "tool_execution_update":
             tb = self.tool_blocks.get(ev["toolCallId"])
             if tb:
                 tb.partial = ev.get("partialResult")
                 tb.touch()
         elif t == "tool_execution_end":
+            self.running_tools.pop(ev["toolCallId"], None)
             tb = self.tool_blocks.get(ev["toolCallId"])
             if tb:
                 tb.result = ev.get("result")
@@ -739,6 +789,8 @@ class InteractiveApp:
             self.working_message = None
             e = ev.get("entry") or {}
             self.blocks.append(SummaryBlock(f"context compacted · {e.get('tokensBefore', 0):,} tokens summarized", e.get("summary", "")))
+        elif t == "todo_changed":
+            self.plan = [dict(x) for x in ev.get("todos") or [] if isinstance(x, dict)]
         elif t == "notice":
             self.notify(ev.get("message", ""), ev.get("level", "info"))
         elif t == "error":
@@ -1249,8 +1301,10 @@ class InteractiveApp:
                 self.editor.set_text(text)
                 self.notify("pasted images can't steer a running turn - send after it finishes (Esc stops it)", "warning")
                 return
-            s.steer(stripped)
-            self.toast = ("message will steer the current run", "info", time.time() + 2)
+            if s.steer(stripped):
+                self.toast = ("sent to Claude Code - it reads it after its current step", "info", time.time() + 3)
+            else:
+                self.toast = ("message will steer the current run after its current step", "info", time.time() + 2)
             return
         body, images = self.expand_mentions(text)
         images = images + self.take_clip_images(text)
@@ -1362,7 +1416,7 @@ class InteractiveApp:
         ext_header = self.widgets.get("__header", ([], {}))[0]
         ext_footer = self.widgets.get("__footer", ([], {}))[0]
         above = above[: max(0, H // 3)]
-        status = [self.render_status(W)]
+        status = [pad(" " + l, W) for l in self.plan_lines(W)] + [self.render_status(W)]
         fixed = len(header) + len(ext_header) + len(above) + len(status) + len(editor) + len(below) + len(footer) + len(ext_footer)
         T = max(3, H - fixed)
         body = self.render_transcript(W, T)
@@ -1415,9 +1469,15 @@ class InteractiveApp:
         live: List[str] = []
         for b in self.blocks[live_at:]:
             try:
-                live.extend(b.lines(inner, ctx))
+                lines = b.lines(inner, ctx)
             except Exception as e:
-                live.append(f"[render error in {b.kind}: {e}]")
+                lines = [f"[render error in {b.kind}: {e}]"]
+            if not live and b is self.current and isinstance(b, AssistantBlock) and b.stable:
+                # the finished head of a long streaming answer (a whole claude-cli turn is one message) goes to the
+                # scrollback now, rather than only when the turn ends - so it can be scrolled back to meanwhile
+                stable.extend(lines[:b.stable])
+                lines = lines[b.stable:]
+            live.extend(lines)
         reset = ""
         if self.committed > len(stable):  # transcript was reset (/new, /resume, /tree): start a fresh screen
             self.committed = 0
@@ -1429,7 +1489,7 @@ class InteractiveApp:
         above = [l for key, (lines, o) in self.widgets.items() if (o or {}).get("placement") not in ("belowEditor", "footer", "header")
                  for l in lines][: max(0, H // 3)]
         below = [l for key, (lines, o) in self.widgets.items() if (o or {}).get("placement") == "belowEditor" for l in lines]
-        bottom = [pad(" " + l, W) for l in above] + [self.render_status(W)] + editor + [pad(" " + l, W) for l in below] + self.render_footer(W)
+        bottom = [pad(" " + l, W) for l in above + self.plan_lines(W)] + [self.render_status(W)] + editor + [pad(" " + l, W) for l in below] + self.render_footer(W)
         room = max(0, H - len(bottom) - 1)
         live_view = ["  " + pad(l, inner) for l in live[-room:]] if room else []
         frame = live_view + bottom
@@ -1533,8 +1593,8 @@ class InteractiveApp:
         p = self.pal
         parts = []
         if self.working and self.working_visible:
-            msg = self.working_message or ("working" + "." * (int(time.time() * 2) % 4))
-            parts.append(fg(p["accent"]) + spinner_frame() + " " + RESET + fg(p["muted"]) + msg + RESET + fg(p["dim"]) + "  esc to interrupt" + RESET)
+            parts.append(fg(p["accent"]) + spinner_frame() + " " + RESET + self.working_status(time.time()) +
+                         fg(p["dim"]) + "  esc to interrupt" + RESET)
         if getattr(self.session, "loading", False):
             self.dirty = True  # keep the spinner moving until startup_complete arrives
             parts.append(fg(p["accent"]) + spinner_frame() + " " + RESET + fg(p["muted"]) +
@@ -1548,7 +1608,95 @@ class InteractiveApp:
             text, level, _ = self.toast
             col = {"error": p["error"], "warning": p["warning"], "success": p["success"]}.get(level, p["accent"])
             parts.append(fg(col) + ("✓ " if level == "success" else "• ") + text + RESET)
-        return " " + "   ".join(parts)
+        return truncate(" " + "   ".join(parts), max(10, W))
+
+    PHASES = {"starting": "starting Claude Code", "requesting": "waiting for the model", "thinking": "thinking",
+              "writing": "writing", "compacting": "compacting context", "tool": "running"}
+    QUIET_WARN = 30.0          # seconds without any sign of life (and no tool running) before the status says so
+    SLOW_TOOL_WARN = 120.0     # a tool running this long is shown in the warning colour
+
+    PLAN_ROWS = 5              # plan steps shown above the status line (a window around the current one)
+
+    def plan_step(self) -> str:
+        """`step 3/5: Add the map loader` - the plan step being worked on, if there is a plan."""
+        plan = self.plan
+        cur = next((i for i, t in enumerate(plan) if t.get("status") == "in_progress"), None)
+        if cur is None:
+            return ""
+        t = plan[cur]
+        return f"step {cur + 1}/{len(plan)}: {t.get('active') or t.get('content') or ''}"
+
+    def plan_lines(self, W: int) -> List[str]:
+        """The plan above the status line while there is work left in it: done steps ticked, the current one
+        highlighted, the rest to come."""
+        p, plan = self.pal, self.plan
+        if not plan:
+            return []
+        left = [t for t in plan if t.get("status") not in ("completed", "cancelled")]
+        if not left:
+            return []
+        done = sum(1 for t in plan if t.get("status") == "completed")
+        cur = next((i for i, t in enumerate(plan) if t.get("status") == "in_progress"),
+                   next((i for i, t in enumerate(plan) if t.get("status") == "pending"), 0))
+        start = max(0, min(cur - 1, len(plan) - self.PLAN_ROWS))
+        shown = plan[start:start + self.PLAN_ROWS]
+        out = [fg(p["accentAlt"]) + BOLD + f"☰ plan {done}/{len(plan)} done" + RESET +
+               (fg(p["dim"]) + f"  ({start} earlier)" + RESET if start else "")]
+        for i, t in enumerate(shown, start + 1):
+            st, text = t.get("status"), str(t.get("content") or "")
+            if st == "completed":
+                line = fg(p["success"]) + "  ✓ " + RESET + fg(p["dim"]) + f"{i}. {text}" + RESET
+            elif st == "in_progress":
+                line = fg(p["accent"]) + BOLD + f"  ▸ {i}. {t.get('active') or text}" + RESET
+            elif st == "cancelled":
+                line = fg(p["dim"]) + f"  – {i}. {text}" + RESET
+            else:
+                line = fg(p["muted"]) + f"  ☐ {i}. {text}" + RESET
+            out.append(truncate(line, max(10, W - 2)))
+        more = len(plan) - (start + len(shown))
+        if more > 0:
+            out.append(fg(p["dim"]) + f"    … {more} more" + RESET)
+        return out
+
+    @staticmethod
+    def clock(secs: float) -> str:
+        secs = max(0, int(secs))
+        if secs < 60:
+            return f"{secs}s"
+        return f"{secs // 60}m{secs % 60:02d}s" if secs < 3600 else f"{secs // 3600}h{secs % 3600 // 60:02d}m"
+
+    def working_status(self, now: float) -> str:
+        """`working 1m23s · ▸ Bash: npm test 45s · Running the tests`: how long this run has taken, what runs now and
+        for how long, and a warning when nothing has come in for a while - so a slow step is told apart from a hang."""
+        p = self.pal
+        out = fg(p["muted"]) + (self.working_message or "working") + RESET
+        if self.run_started:
+            out += " " + fg(p["accent"]) + self.clock(now - self.run_started) + RESET
+        a = self.activity or {}
+        tool, since, more = "", 0.0, 0
+        if a.get("tool"):
+            tool, since, more = str(a["tool"]), float(a.get("toolSince") or now), max(0, int(a.get("tools") or 1) - 1)
+        elif self.running_tools:
+            tool, since = max(self.running_tools.values(), key=lambda x: x[1])
+            more = len(self.running_tools) - 1
+        sep = fg(p["dim"]) + " · " + RESET
+        if tool:
+            dur = now - since
+            out += sep + fg(p["warning"] if dur >= self.SLOW_TOOL_WARN else p["text"]) + "▸ " + truncate(tool, 60) + \
+                " " + self.clock(dur) + RESET + (fg(p["dim"]) + f" +{more} more" + RESET if more else "")
+        elif a.get("phase"):
+            phase = str(a["phase"])
+            label = f"preparing {a.get('label') or 'a tool'}" if phase == "preparing" else self.PHASES.get(phase, phase)
+            out += sep + fg(p["text"]) + label + " " + self.clock(now - float(a.get("since") or now)) + RESET
+        step = self.plan_step()
+        if step:
+            out += sep + fg(p["accentAlt"]) + truncate(step, 60) + RESET
+        elif a.get("summary"):
+            out += sep + fg(p["dim"]) + truncate(str(a["summary"]), 50) + RESET
+        quiet = now - (self.last_event_at or now)
+        if not tool and quiet >= self.QUIET_WARN:
+            out += sep + fg(p["warning"]) + f"no output for {self.clock(quiet)}" + RESET
+        return out
 
     def render_editor(self, W: int) -> List[str]:
         if self.ext_editor_lines is not None and not self.dialogs:  # an extension's editor component draws itself

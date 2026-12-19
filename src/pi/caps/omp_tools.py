@@ -936,16 +936,6 @@ def _commands(session: Any) -> Dict[str, Any]:
             return f"Labeled current leaf {session.sessions.leaf_id} as '{arg}'."
         return "No active entry to label."
 
-    def cmd_agents(_args: str) -> str:
-        from . import task as task_mod
-        agents = task_mod.discover_agents(session)
-        if not agents:
-            return "No named agents found."
-        return "\n".join(
-            f"- {name}: {a['description'] or '(no description)'}" + (f" [model={a['model']}]" if a.get("model") else "")
-            for name, a in sorted(agents.items())
-        )
-
     def cmd_git(args: str) -> str:
         sub = args.strip() or "status"
         if sub == "status":
@@ -1072,7 +1062,7 @@ def _commands(session: Any) -> Dict[str, Any]:
         "remove-dir": ("Remove an extra workspace directory", cmd_remove_dir),
         "dirs": ("List current and extra workspace directories", cmd_dirs),
         "branch": ("Inspect, label, or rewind session branch", cmd_branch),
-        "agents": ("List discovered named subagents", cmd_agents),
+        # (named subagents are listed by the built-in /agents: `/agents named`)
         "git": ("Quick git status/branch/log/diff", cmd_git),
         "skills": ("List or search active skills", cmd_skills),
         "stats": ("Show session token, cost, and turn summary", cmd_stats),

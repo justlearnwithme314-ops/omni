@@ -15,8 +15,11 @@ Code session (`--resume <session id>`) with all its context, tool results includ
 (resuming the session) when the model, thinking level or claudeCli settings change, after a stop (esc), or after
 `idleMinutes` without a message.
 
-Claude Code works with its own tools and its own permission rules, and Omni shows its answer, with the tools it used
-shown as thinking lines. Omni's system prompt is not sent to it. The active profile's own Omni tools (todo, memory,
+Claude Code works with its own tools and its own permission rules, and Omni shows its answer, with its reasoning
+(thinking summaries: Claude Code streams thinking empty unless `showThinkingSummaries` is on, which Omni sets) and the
+tools it used shown as thinking lines - each with how long it took and whether it failed, subagents' tools and words
+indented under them - and what it is doing right now (waiting for the model, thinking, which tool since when) in the
+status bar. Omni's system prompt is not sent to it. The active profile's own Omni tools (todo, memory,
 web_search, task, ...) are offered to it through Omni's MCP server as `mcp__omni__<name>` and run inside Omni, with
 the profile's gates and hooks - except Omni's file/shell tools (Claude Code has its own), codemode/tool_search and
 cycle_memory (Claude Code compacts its own context). Claude Code asks before using them unless your permission mode
@@ -31,7 +34,8 @@ Usage: Claude Code's end-of-turn totals add up every API call of the turn (each 
 context), so Omni records the last call's usage - the real context size - with the totals kept as `turnUsage`, and
 takes the context window Claude Code reports for the model (often 1M) instead of a fixed 200k.
 
-Settings (`settings.json` -> "claudeCli", all optional):
+Settings (`settings.json` -> "claudeCli", all optional; a profile may set its own "claudeCli" defaults, such as its
+subagents in "agents", and settings.json wins over them key by key, its "agents" added to the profile's):
 
     "claudeCli": {
       "path": "C:/Users/me/AppData/Roaming/npm/claude.cmd",   # when `claude` is not on PATH
@@ -40,6 +44,7 @@ Settings (`settings.json` -> "claudeCli", all optional):
       "disallowedTools": ["Bash(rm *)"],             # passed as --disallowedTools
       "appendSystemPrompt": "",          # passed as --append-system-prompt
       "minimal": false,                  # true: no skills, slash commands, MCP, hooks, CLAUDE.md or auto memory
+      "claudeMd": false,                 # with minimal: true still loads CLAUDE.md files (the gamedev profile sets it)
       "tools": "Bash,Read,Edit,Write,Glob,Grep",   # built-in tools (--tools); "" = none; minimal's default shown
       "settings": {},                    # extra Claude Code settings, passed as --settings
       "systemPrompt": "",                # replaces Claude Code's system prompt entirely (--system-prompt)
@@ -50,6 +55,8 @@ Settings (`settings.json` -> "claudeCli", all optional):
       "idleMinutes": 30,                 # close a kept-open claude after this long without a message
       "omniTools": true,                 # false: none of Omni's tools; or a list of names to offer
       "profilePrompt": true,             # false: do not add the profile's instructions to Claude Code's prompt
+      "thinkingSummaries": true,         # false: no showThinkingSummaries (thinking then arrives empty)
+      "subagentText": true,              # false: show only subagents' tool calls, not what they say (--forward-subagent-text)
       # token efficiency (every API call re-sends the whole conversation; 0/false = Claude Code's own default)
       "compactWindow": 200000,           # Claude Code compacts near this many tokens (min 100000; its default ~1M)
       "bashOutputChars": 20000,          # BASH_MAX_OUTPUT_LENGTH
@@ -69,7 +76,7 @@ When Omni has a window, Claude Code's permission questions come to you there (al
 rest of the session, or deny) through a small approval tool Omni gives it (`--permission-prompt-tool`); set
 "askPermission": false to turn that off. Without a window (omni -p), questions are refused. Allow what you trust with `permissionMode` or `allowedTools`; nothing is allowed by default.
 `/claude-permissions` picks the mode and saves it to settings.json. Omni's thinking level (shift+tab) is passed as
-`--effort`; "off" passes none, so the model's own default applies.
+`--effort`; "off" passes `--effort low`, the least thinking Claude Code allows.
 
 Whether using a Claude subscription this way is within Anthropic's terms is for you to judge: their pages say
 subscription use is for "ordinary use of Claude Code" and prohibit routing third-party traffic against subscription
@@ -81,6 +88,7 @@ import atexit
 import collections
 import json
 import os
+import queue
 import secrets
 import shutil
 import subprocess
@@ -123,11 +131,15 @@ EFFICIENCY_NOTE = (
     "independent commands into one call, do not re-read a file you just edited, and run long test suites once, at "
     "the end, rather than repeatedly.")
 # Omni tools not offered to Claude Code: it has its own file/shell tools, codemode/tool_search are Omni's own model
-# plumbing, and cycle_memory compacts Omni's copy of the chat, not Claude Code's (which compacts itself)
-NOT_BRIDGED = frozenset({"read", "bash", "edit", "write", "grep", "find", "ls", "codemode", "tool_search", "cycle_memory"})
+# plumbing, and cycle_memory / checkpoint / rewind edit Omni's copy of the chat, not Claude Code's own context (so for
+# Claude Code they would only cost two tool calls and leave it believing it freed context it did not)
+NOT_BRIDGED = frozenset({"read", "bash", "edit", "write", "grep", "find", "ls", "codemode", "tool_search", "cycle_memory",
+                         "checkpoint", "rewind"})
 MINIMAL_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
-# Omni's thinking levels -> Claude Code's --effort (low | medium | high | xhigh | max; which apply depends on the model)
-EFFORT = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+# Omni's thinking levels -> Claude Code's --effort (low | medium | high | xhigh | max; which apply depends on the model).
+# Claude Code has no way to turn thinking off (MAX_THINKING_TOKENS=0, CLAUDE_CODE_DISABLE_THINKING and
+# alwaysThinkingEnabled false all still think, tested with 2.1.345), so "off" is the least it allows: low effort.
+EFFORT = {"off": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
 
 
 class ClaudeCliError(Exception):
@@ -154,7 +166,7 @@ def build_args(model: str, settings: Dict[str, Any], session_id: Optional[str], 
     args = ["-p", "--output-format", "stream-json", "--verbose"]
     if model:
         args += ["--model", model]
-    if level and level in EFFORT:                      # "off": no flag, so the model's own default applies
+    if level and level in EFFORT:
         args += ["--effort", EFFORT[level]]
     mode = str(settings.get("permissionMode") or "")
     if mode:
@@ -179,6 +191,9 @@ def build_args(model: str, settings: Dict[str, Any], session_id: Optional[str], 
     if minimal:
         args += ["--disable-slash-commands", "--strict-mcp-config"]
         extra_settings.setdefault("disableAllHooks", True)
+    if settings.get("thinkingSummaries", True) is not False:
+        # without it Claude Code streams every thinking block empty (only the signature), so Omni had no reasoning to show
+        extra_settings.setdefault("showThinkingSummaries", True)
     if extra_settings:
         args += ["--settings", json.dumps(extra_settings)]
     if settings.get("subagents", True) is not False:   # a cheap helper the model can delegate reading/searching to
@@ -186,6 +201,8 @@ def build_args(model: str, settings: Dict[str, Any], session_id: Optional[str], 
         if isinstance(settings.get("agents"), dict):
             agents.update(settings["agents"])
         args += ["--agents", json.dumps(agents)]
+    if settings.get("subagentText", True) is not False:  # what subagents say and think, not only their tool calls
+        args += ["--forward-subagent-text"]
     if settings.get("systemPrompt"):                   # replaces Claude Code's whole prompt, tool guidance included
         args += ["--system-prompt", str(settings["systemPrompt"])]
     if session_id:
@@ -324,6 +341,8 @@ def build_env(settings: Dict[str, Any], base: Optional[Dict[str, str]] = None) -
     env = dict(os.environ if base is None else base)
     if settings.get("minimal"):
         env.update(MINIMAL_ENV)
+        if settings.get("claudeMd") is True:           # minimal, but still the project's CLAUDE.md (its build commands)
+            env.pop("CLAUDE_CODE_DISABLE_CLAUDE_MDS", None)
     env.update(efficiency_env(settings))
     if isinstance(settings.get("env"), dict):
         env.update({str(k): str(v) for k, v in settings["env"].items()})
@@ -379,11 +398,247 @@ def turn_images(context: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
+def _one(v: Any, n: int = 140) -> str:
+    """One line, at most n characters."""
+    t = " ".join(str(v).split())
+    return t if len(t) <= n else t[:n - 1] + "…"
+
+
+def _short_path(path: Any, cwd: str = "") -> str:
+    p = str(path or "")
+    if cwd and p:
+        try:
+            if os.path.isabs(p) and os.path.commonpath([os.path.abspath(p), os.path.abspath(cwd)]) == os.path.abspath(cwd):
+                p = os.path.relpath(p, cwd)
+        except ValueError:                              # another drive
+            pass
+    return p.replace("\\", "/")
+
+
+def _nlines(v: Any) -> int:
+    t = str(v or "")
+    return t.count("\n") + 1 if t else 0
+
+
+def _tool_label(block: Dict[str, Any], cwd: str = "") -> str:
+    """What a tool call does, in one line: the command and its description, the file and line range read, how many
+    lines an edit removes and adds, the pattern searched and where, which subagent does what."""
+    name = str(block.get("name") or "tool")
+    a = block.get("input") if isinstance(block.get("input"), dict) else {}
+    path = _short_path(a.get("file_path") or a.get("notebook_path") or a.get("path") or "", cwd)
+    if name == "Bash":
+        out = f"Bash: {_one(a.get('command', ''))}"
+        if a.get("description"):
+            out += f"  — {_one(a['description'], 80)}"
+        return out + ("  (background)" if a.get("run_in_background") else "")
+    if name == "Read":
+        rng = ""
+        if a.get("offset") or a.get("limit"):
+            start = int(a.get("offset") or 1)
+            rng = f":{start}" + (f"-{start + int(a['limit']) - 1}" if a.get("limit") else "+")
+        elif a.get("pages"):
+            rng = f" (pages {a['pages']})"
+        return f"Read: {path}{rng}"
+    if name == "Edit":
+        return (f"Edit: {path} (−{_nlines(a.get('old_string'))} +{_nlines(a.get('new_string'))} lines"
+                + (", every match)" if a.get("replace_all") else ")"))
+    if name == "MultiEdit":
+        return f"Edit: {path} ({len(a.get('edits') or [])} edits)"
+    if name == "Write":
+        return f"Write: {path} ({_nlines(a.get('content'))} lines)"
+    if name == "Grep":
+        where = f" in {path}" if path else ""
+        filt = "".join(f" {k}={a[k]}" for k in ("glob", "type") if a.get(k))
+        return f"Grep: /{_one(a.get('pattern', ''), 80)}/{where}{filt}" + (f" ({a['output_mode']})" if a.get("output_mode") else "")
+    if name == "Glob":
+        return f"Glob: {a.get('pattern', '')}" + (f" in {path}" if path else "")
+    if name in ("Agent", "Task"):
+        return f"Agent({a.get('subagent_type') or 'general'}): {_one(a.get('description') or a.get('prompt') or '', 100)}"
+    if name == "WebFetch":
+        return f"WebFetch: {a.get('url', '')}"
+    if name == "WebSearch":
+        return f"WebSearch: {_one(a.get('query', ''), 100)}"
+    if name == "Skill":
+        return f"Skill: {a.get('skill') or a.get('name') or ''}"
+    if name.startswith("mcp__"):
+        _, server, tool = (name.split("__", 2) + ["", ""])[:3]
+        name = f"{server} {tool}" if server == "omni" else f"{server}/{tool}"
+    hint = next((a[k] for k in ("command", "file_path", "path", "pattern", "url", "query", "description", "goal", "prompt")
+                 if a.get(k)), None)
+    if hint is None and a:
+        hint = json.dumps(a, ensure_ascii=False)
+    return name + (f": {_one(hint, 120)}" if hint else "")
+
+
 def _tool_line(block: Dict[str, Any]) -> str:
-    args = block.get("input") or {}
-    hint = next((str(args[k]) for k in ("command", "file_path", "path", "pattern", "url", "query", "description")
-                 if isinstance(args, dict) and args.get(k)), "")
-    return f"▸ {block.get('name', 'tool')}" + (f": {hint[:120]}" if hint else "") + "\n"
+    return "▸ " + _tool_label(block) + "\n"
+
+
+def _secs(t: float) -> str:
+    return f"{t:.1f}s" if t < 60 else f"{int(t // 60)}m{int(t % 60):02d}s"
+
+
+def _result_body(block: Dict[str, Any]) -> str:
+    c = block.get("content")
+    return c if isinstance(c, str) else "".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+
+
+def _result_text(block: Dict[str, Any]) -> str:
+    """The first line of a failed tool's output (with the line after "Exit code N", which says what failed)."""
+    lines = [" ".join(ln.split()) for ln in _result_body(block).splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    head = lines[0]
+    if head.lower().startswith("exit code") and len(lines) > 1:
+        head += " · " + lines[1]
+    return head[:160]
+
+
+def _result_stats(name: str, block: Dict[str, Any]) -> str:
+    """How much a finished tool returned: output lines of a command, lines read, matches found."""
+    body = _result_body(block).strip()
+    n = len([ln for ln in body.splitlines() if ln.strip()]) if body else 0
+    if name == "Bash":
+        return f"{n} line{'s' * (n != 1)} of output" if n else "no output"
+    if name == "Read":
+        return f"{n} line{'s' * (n != 1)}"
+    if name in ("Grep", "Glob"):
+        return f"{n} result{'s' * (n != 1)}" if n and not body.lower().startswith(("no matches", "no files")) else "nothing found"
+    return ""
+
+
+PLAN_TOOLS = {"TodoWrite", "mcp__omni__todo", "todo"}
+PLAN_MARK = {"completed": "✓", "in_progress": "▸", "pending": "☐", "cancelled": "–"}
+
+SUB = "  ↳ "                    # prefix of a subagent's lines
+SUB_TEXT_CHARS = 600            # a subagent's text/thinking shown per block (its full report reaches the main agent)
+SLOW_TOOL = 2.0                 # a finished tool whose line was already closed gets its own line from this many seconds
+
+
+class _Feed:
+    """Turns Claude Code's stream into what Omni shows: the thinking, one line per tool call saying exactly what it does
+    and then how long it took and what came back or why it failed (on the same line when nothing came in between),
+    the plan with the step being worked on, subagents' tools and words indented, and the current activity
+    (`{"type": "activity"}`: waiting for the model, thinking, which tool runs since when, the plan) for the status bar,
+    so a long tool call shows as running rather than stuck."""
+
+    def __init__(self, b: Any, cwd: str = ""):
+        self.b = b
+        self.cwd = cwd
+        self.pending: Dict[str, Dict[str, Any]] = {}   # tool_use_id -> label, name, start, sub
+        self.open: Optional[str] = None                 # the tool whose line waits for its result
+        self.nl = True                                  # the thinking text so far ends a line
+        self.phase, self.label, self.since = "starting", "", time.time()
+        self.summary = ""
+        self.plan: List[Dict[str, Any]] = []            # [{"id", "content", "status"}] from TodoWrite / Omni's todo
+        self._last: Any = None
+
+    def _last_is_thinking(self) -> bool:
+        content = getattr(self.b, "content", None)
+        return bool(content) and content[-1].get("type") == "thinking"
+
+    def think(self, s: str, line: bool = False) -> Dict[str, Any]:
+        if (self.open is not None or (line and not self.nl)) and self._last_is_thinking():
+            s = "\n" + s                                # close the tool line or the sentence before this line
+        self.open = None
+        self.nl = s.endswith("\n")
+        return self.b.thinking(s, None)
+
+    def text(self, s: str) -> Dict[str, Any]:
+        self.open, self.nl = None, True                 # a text block starts; the open tool line stays as it is
+        return self.b.text(s)
+
+    def sub_words(self, s: str) -> Optional[Dict[str, Any]]:
+        s = s.strip()
+        if not s:
+            return None
+        if len(s) > SUB_TEXT_CHARS:
+            s = s[:SUB_TEXT_CHARS].rstrip() + " …"
+        return self.think("".join(SUB + ln + "\n" for ln in s.splitlines() if ln.strip()), line=True)
+
+    # -- the plan
+    def _plan_update(self, name: str, a: Dict[str, Any]) -> Optional[str]:
+        """Apply a TodoWrite / todo call to the plan; the lines that show the change (None: not a plan change)."""
+        todos = a.get("todos")
+        if not isinstance(todos, list):
+            return None
+        old = [dict(t) for t in self.plan]
+        merge = bool(a.get("merge")) and name != "TodoWrite"
+        by_id = {t["id"]: t for t in old} if merge else {}
+        order = [t["id"] for t in old] if merge else []
+        for i, raw in enumerate(todos):
+            if not isinstance(raw, dict):
+                continue
+            tid = str(raw.get("id") or (raw.get("content") if name == "TodoWrite" else None) or len(order) + 1)
+            prev = by_id.get(tid, {})
+            by_id[tid] = {"id": tid, "content": _one(raw.get("content") or prev.get("content") or "", 90),
+                          "status": str(raw.get("status") or prev.get("status") or "pending"),
+                          "active": _one(raw.get("activeForm") or "", 90)}
+            if tid not in order:
+                order.append(tid)
+        self.plan = [by_id[i] for i in order]
+        done = sum(1 for t in self.plan if t["status"] == "completed")
+        now = next((t for t in self.plan if t["status"] == "in_progress"), None)
+        head = f"☰ plan {done}/{len(self.plan)} done"
+        if [t["content"] for t in old] != [t["content"] for t in self.plan]:     # new or changed steps: all of them
+            return head + "\n" + "".join(f"   {PLAN_MARK.get(t['status'], '☐')} {i}. {t['content']}\n"
+                                         for i, t in enumerate(self.plan, 1))
+        before = {t["id"]: t["status"] for t in old}
+        finished = [t["content"] for t in self.plan if t["status"] == "completed" and before.get(t["id"]) != "completed"]
+        out = head + "".join(f" · ✓ {c}" for c in finished)
+        if now is not None:
+            out += f" · now step {self.plan.index(now) + 1}: {now['active'] or now['content']}"
+        return out + "\n"
+
+    def tool_start(self, block: Dict[str, Any], sub: bool) -> List[Dict[str, Any]]:
+        name = str(block.get("name") or "")
+        tid = str(block.get("id") or "")
+        plan_lines = self._plan_update(name, block.get("input") or {}) if name in PLAN_TOOLS and not sub else None
+        if plan_lines is not None:                      # the plan instead of a JSON blob
+            ev = self.think(plan_lines, line=True)
+            if tid:
+                self.pending[tid] = {"label": "updating the plan", "name": name, "start": time.time(), "sub": sub, "quiet": True}
+            return [ev, *self.activity("tool")]
+        label = _tool_label(block, self.cwd)
+        ev = self.think((SUB if sub else "") + "▸ " + label, line=True)   # no newline yet: the result goes after it
+        self.nl = False
+        if tid:
+            self.open = tid
+            self.pending[tid] = {"label": label, "name": name, "start": time.time(), "sub": sub}
+        return [ev, *self.activity("tool")]
+
+    def tool_end(self, block: Dict[str, Any]) -> List[Dict[str, Any]]:
+        p = self.pending.pop(str(block.get("tool_use_id") or ""), None)
+        if p is None:
+            return []
+        dt = time.time() - p["start"]
+        err = bool(block.get("is_error"))
+        out: List[Dict[str, Any]] = []
+        if p.get("quiet") and not err:
+            return out + self.activity("requesting" if not self.pending else None)
+        stats = "" if err else _result_stats(p["name"], block)
+        note = f" {_result_text(block)}" if err else (f" · {stats}" if stats else "")
+        mark = "✗" if err else "✓"
+        if self.open == block.get("tool_use_id") and self._last_is_thinking():
+            out.append(self.b.thinking(f"  {mark} {_secs(dt)}{note}\n", None))
+            self.open, self.nl = None, True
+        elif err or dt >= SLOW_TOOL:
+            out.append(self.think(f"{SUB if p['sub'] else ''}  {mark} {p['label'][:60]} · {_secs(dt)}{note}\n", line=True))
+        out += self.activity("requesting" if not self.pending else None)
+        return out
+
+    def activity(self, phase: Optional[str] = None, label: str = "") -> List[Dict[str, Any]]:
+        """The activity event, when something in it changed."""
+        if phase is not None and (phase, label) != (self.phase, self.label):
+            self.phase, self.label, self.since = phase, label, time.time()
+        cur = max(self.pending.values(), key=lambda p: p["start"]) if self.pending else None
+        act = {"phase": self.phase, "label": self.label, "since": self.since, "summary": self.summary,
+               "tool": cur["label"] if cur else "", "toolSince": cur["start"] if cur else 0.0,
+               "tools": len(self.pending), "plan": [dict(t) for t in self.plan]}
+        if act == self._last:
+            return []
+        self._last = act
+        return [{"type": "activity", "activity": dict(act)}]
 
 
 # ------------------------------------------------------------------------------- remembering Claude Code sessions
@@ -490,6 +745,12 @@ class _Live:
         self._stderr: "collections.deque[str]" = collections.deque(maxlen=200)
         self._reader = threading.Thread(target=self._drain, daemon=True, name="omni-claude-cli-stderr")
         self._reader.start()
+        # stdout is read on its own thread, so a turn can wait a short while for more output (after a steer)
+        self.out: "queue.Queue[Optional[str]]" = queue.Queue()
+        threading.Thread(target=self._read_out, daemon=True, name="omni-claude-cli-stdout").start()
+        self.in_turn = False                          # a turn is running: messages written now steer it
+        self.unread_steers = 0                        # steering written since Claude Code last started a request
+        self.steered = 0                              # steering written during the current turn
 
     def _drain(self) -> None:
         try:
@@ -497,6 +758,30 @@ class _Live:
                 self._stderr.append(line)
         except (OSError, ValueError):
             pass
+
+    def _read_out(self) -> None:
+        try:
+            for line in self.proc.stdout or ():
+                self.out.put(line)
+        except (OSError, ValueError):
+            pass
+        self.out.put(None)                            # end of output: claude exited
+
+    def steer(self, content: Any) -> bool:
+        """Write a message into the running turn. Claude Code reads it at its next request (after the tool that runs
+        now) and carries on with it, in the same turn - or, if it arrives while the final answer is being written,
+        right after that answer, as one more turn that the running Omni request reads too."""
+        with self._wlock:
+            if not self.in_turn or not self.alive():
+                return False
+            try:
+                self.proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n")
+                self.proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                return False
+            self.unread_steers += 1
+            self.steered += 1
+            return True
 
     def stderr_text(self) -> str:
         self._reader.join(2)
@@ -520,6 +805,23 @@ class _Live:
         ev.wait(wait)
         slot = self._pending.pop(rid, [None, None])
         return slot[1]
+
+    def answer(self, ev: Dict[str, Any]) -> None:
+        """Claude Code asked the host something over stdout (control_request). Omni answers through its MCP server
+        instead, so say no rather than leave Claude Code waiting for a reply that never comes (a turn that hangs)."""
+        req = ev.get("request") or {}
+        rid = ev.get("request_id")
+        if req.get("subtype") == "can_use_tool":
+            resp = {"subtype": "success", "request_id": rid,
+                    "response": {"behavior": "deny", "message": "Omni answers permission questions through mcp__omni__approve."}}
+        else:
+            resp = {"subtype": "error", "request_id": rid, "error": f"Omni does not handle {req.get('subtype') or 'this request'}"}
+        try:
+            with self._wlock:
+                self.proc.stdin.write(json.dumps({"type": "control_response", "response": resp}) + "\n")
+                self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
 
     def resolve(self, ev: Dict[str, Any]) -> None:
         resp = ev.get("response") or {}
@@ -605,6 +907,41 @@ def apply_live(key: str, model: Optional[str] = None, mode: Optional[str] = None
 
 
 _LIVE: Dict[str, _Live] = {}                    # Omni conversation -> its kept-open claude
+
+
+def _next_turn_start(live: "_Live", wait: float) -> Optional[str]:
+    """After a result: the first line of a turn Claude Code starts by itself (for a message sent while it was
+    finishing), if one starts within `wait` seconds. Events that trail a result (task_summary, rate limits, answers to
+    control requests) are not a new turn and are skipped."""
+    deadline = time.time() + wait
+    while True:
+        left = deadline - time.time()
+        if left <= 0:
+            return None
+        try:
+            raw = live.out.get(timeout=left)
+        except queue.Empty:
+            return None
+        if raw is None:                                 # claude exited
+            live.out.put(None)
+            return None
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        t = ev.get("type")
+        if t == "control_response":
+            live.resolve(ev)
+        elif t == "control_request":
+            live.answer(ev)
+        elif (t == "system" and ev.get("subtype") in ("init", "status")) or t in ("stream_event", "assistant", "user"):
+            return raw
+
+
+def steer_live(key: str, content: Any) -> bool:
+    """Steer the turn running for conversation `key` right now; False when there is none (Omni queues it instead)."""
+    live = _LIVE.get(key)
+    return live is not None and live.steer(content)
 
 
 def _sweep(idle_seconds: float) -> List[_Live]:
@@ -772,19 +1109,27 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     turn_usage: Dict[str, int] = {}
     window = 0
     try:
-        try:
-            proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n")
-            proc.stdin.flush()
-            if not persistent:
-                proc.stdin.close()                      # one message, then claude finishes and exits
-        except (OSError, ValueError):
-            pass                                        # claude already exited; reported below
+        with live._wlock:
+            try:
+                proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n")
+                proc.stdin.flush()
+                if not persistent:
+                    proc.stdin.close()                  # one message, then claude finishes and exits
+            except (OSError, ValueError):
+                pass                                    # claude already exited; reported below
+            live.in_turn, live.unread_steers, live.steered = persistent, 0, 0
         got_text = False
         streamed: set = set()                           # messages whose text/thinking already came in pieces
         current: Optional[str] = None
         last_call: Dict[str, Any] = {}                  # usage of the latest API call = the real context size
-        for line in proc.stdout:
-            line = line.strip()
+        feed = _Feed(b, cwd)
+        yield from feed.activity("starting")
+        pushed: Optional[str] = None
+        while True:
+            raw, pushed = (pushed, None) if pushed is not None else (live.out.get(), None)
+            if raw is None:                             # claude exited
+                break
+            line = raw.strip()
             if not line.startswith("{"):
                 continue
             try:
@@ -795,15 +1140,32 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 live.resolve(ev)
                 continue
             if ev.get("type") == "control_request":    # nothing to ask us here; say so instead of leaving it waiting
+                live.answer(ev)
                 continue
             t = ev.get("type")
+            sub = bool(ev.get("parent_tool_use_id"))    # from a subagent (Agent tool) rather than the main model
             if t == "rate_limit_event":                 # plan limits (5-hour / 7-day) for Omni's status bar
                 record_rate_limit(ev.get("rate_limit_info") or {}, options.get("agentDir"))
                 continue
-            if t == "system" and ev.get("session_id"):
-                remember_session(agent_dir, key, str(ev["session_id"]), cwd)
+            if t == "system":
+                if ev.get("session_id"):
+                    remember_session(agent_dir, key, str(ev["session_id"]), cwd)
+                st = ev.get("subtype")
+                if st == "status" and ev.get("status") == "requesting":
+                    if live.unread_steers and not sub:  # this request carries the message you sent meanwhile
+                        live.unread_steers = 0
+                        yield feed.think("✉ Claude Code read your message\n", line=True)
+                    if not feed.pending:
+                        yield from feed.activity("requesting")
+                elif st == "status" and ev.get("status") == "compacting":
+                    yield from feed.activity("compacting")
+                elif st == "task_summary":              # Claude Code's own one-line "what I am doing now"
+                    feed.summary = str(ev.get("detail") or "")[:120]
+                    yield from feed.activity()
+                elif st == "compact_boundary":
+                    yield feed.think("⟲ Claude Code compacted its context\n", line=True)
             elif t == "stream_event":
-                if ev.get("parent_tool_use_id"):        # a subagent's pieces: its whole messages are shown instead
+                if sub:                                 # a subagent's pieces: its whole messages are shown instead
                     continue
                 e = ev.get("event") or {}
                 if e.get("type") == "message_start":
@@ -811,28 +1173,47 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                     last_call = dict((e.get("message") or {}).get("usage") or {})
                 elif e.get("type") == "message_delta" and isinstance(e.get("usage"), dict):
                     last_call.update({k: v for k, v in e["usage"].items() if isinstance(v, int)})
+                elif e.get("type") == "content_block_start":
+                    cb = e.get("content_block") or {}
+                    kind = cb.get("type")
+                    if kind in ("thinking", "redacted_thinking"):
+                        yield from feed.activity("thinking")
+                    elif kind == "text":
+                        yield from feed.activity("writing")
+                    elif kind == "tool_use":            # its input is still being written
+                        yield from feed.activity("preparing", str(cb.get("name") or "tool"))
                 elif e.get("type") == "content_block_delta":
                     d = e.get("delta") or {}
                     if d.get("type") == "text_delta" and d.get("text"):
                         streamed.add(current)
                         got_text = True
-                        yield b.text(d["text"])
+                        yield feed.text(d["text"])
                     elif d.get("type") == "thinking_delta" and d.get("thinking"):
                         streamed.add(current)
-                        yield b.thinking(d["thinking"], None)
+                        yield feed.think(d["thinking"])
             elif t == "assistant":
                 msg = ev.get("message") or {}
                 pieces = msg.get("id") in streamed
-                if not ev.get("parent_tool_use_id") and isinstance(msg.get("usage"), dict) and not pieces:
+                if not sub and isinstance(msg.get("usage"), dict) and not pieces:
                     last_call = dict(msg["usage"])
                 for block in msg.get("content") or []:
-                    if block.get("type") == "text" and block.get("text") and not pieces:
+                    bt = block.get("type")
+                    if bt == "tool_use":
+                        yield from feed.tool_start(block, sub)
+                    elif sub and bt in ("text", "thinking"):    # a subagent's words: indented, never the answer
+                        w = feed.sub_words(str(block.get(bt) or ""))
+                        if w is not None:
+                            yield w
+                    elif bt == "text" and block.get("text") and not pieces:
                         got_text = True
-                        yield b.text(block["text"])
-                    elif block.get("type") == "thinking" and block.get("thinking") and not pieces:
-                        yield b.thinking(block["thinking"], None)
-                    elif block.get("type") == "tool_use":
-                        yield b.thinking(_tool_line(block), None)
+                        yield feed.text(block["text"])
+                    elif bt == "thinking" and block.get("thinking") and not pieces:
+                        yield feed.think(block["thinking"])
+            elif t == "user":                           # tool results: the tool finished
+                content = (ev.get("message") or {}).get("content")
+                for block in content if isinstance(content, list) else []:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        yield from feed.tool_end(block)
             elif t == "result":
                 if ev.get("session_id"):
                     remember_session(agent_dir, key, str(ev["session_id"]), cwd)
@@ -854,8 +1235,21 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 elif not got_text and isinstance(ev.get("result"), str) and ev["result"].strip():
                     yield b.text(ev["result"].strip())
                 finished = True
-                if persistent:
-                    break                               # the program stays open for the next message
+                if persistent:                          # the program stays open for the next message
+                    with live._wlock:                   # from now on a message waits in Omni's queue instead
+                        live.in_turn = False
+                        unread, steered = live.unread_steers, live.steered
+                    # a message sent while the answer was being written makes Claude Code run one more turn right
+                    # after this one: read it as part of this answer rather than leave it for the next message
+                    nxt = _next_turn_start(live, 20.0 if unread else 1.5) if steered else None
+                    if nxt is not None:
+                        pushed, finished, error = nxt, False, None
+                        with live._wlock:
+                            live.in_turn = True
+                            live.unread_steers = 0      # that turn is the one reading what you sent
+                        yield feed.think("↪ continuing with your message\n", line=True)
+                        continue
+                    break
         if not persistent or not finished:
             try:
                 proc.wait(timeout=30)
@@ -863,6 +1257,8 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 live.close(graceful=False)
     finally:
         stop_watch.set()
+        with live._wlock:
+            live.in_turn = False
         aborted = signal is not None and getattr(signal, "aborted", False)
         if persistent and finished and not aborted and live.alive():
             live.used = time.time()

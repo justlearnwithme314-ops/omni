@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -170,6 +171,9 @@ class UserBlock(Block):
 
 
 # -------------------------------------------------------------------------------------------- assistant
+PLAN_ITEM = re.compile(r"^[✓▸☐–] \d+\. ")
+
+
 class AssistantBlock(Block):
     kind = "assistant"
 
@@ -177,24 +181,105 @@ class AssistantBlock(Block):
         super().__init__()
         self.message = message
         self.streaming = False
+        self._parts: Dict[int, Any] = {}   # content index -> (key, lines, tail): only the growing part is re-rendered
+        self.stable = 0                    # while streaming: how many leading lines can no longer change
+        self.offset: Optional[tuple] = None   # (parts, chars): show only what came after this point (after a steer)
+        self._tail = 0                     # visual rows of the last rendered line of the last part
 
     def animated(self):
-        return self.streaming
+        return self.streaming and not any(b.get("thinking", "").strip() or b.get("text")
+                                          for _, b in self._view())   # only the "thinking…" spinner moves
+
+    @staticmethod
+    def _activity_line(line: str, p: Dict[str, str]) -> str:
+        """A thinking line, styled by what it is: a tool call (and its ✓/✗ result), a plan line, a subagent's words, a
+        note from Omni - or the model's own reasoning."""
+        body = line.lstrip(" ")
+        lead = line[:len(line) - len(body)]
+        sub = body.startswith("↳ ")
+        if sub:
+            body = body[2:]
+            lead += fg(p["dim"]) + "↳ " + RESET
+        if lead and PLAN_ITEM.match(body):        # a step of the plan: "   ▸ 2. Add the loader"
+            col = {"✓": p["success"], "▸": p["accent"]}.get(body[0], p["muted"])
+            return lead + fg(col) + body[:2] + RESET + fg(p["accentAlt"] if body[0] == "▸" else p["muted"]) + body[2:] + RESET
+        if body.startswith("▸ "):
+            res = ""
+            for mark, col in (("  ✓ ", p["success"]), ("  ✗ ", p["error"])):
+                if mark in body:
+                    body, _, tail = body.partition(mark)
+                    res = fg(col) + mark + tail + RESET
+                    break
+            name, sep, rest = body[2:].partition(": ")
+            return (lead + fg(p["accent"]) + "▸ " + RESET + fg(p["toolTitle"]) + BOLD + name + NOBOLD +
+                    (fg(p["text"]) + sep + rest if sep else "") + RESET + res)
+        if body.startswith(("✓ ", "✗ ")):
+            return lead + fg(p["success"] if body[0] == "✓" else p["error"]) + body + RESET
+        if body.startswith(("☰ ", "✉ ", "↪ ", "⟲ ")):
+            return lead + fg(p["accentAlt"]) + body + RESET
+        if sub:
+            return lead + fg(p["dim"]) + ITALIC + body + RESET
+        return lead + fg(p["thinkingText"]) + ITALIC + body + RESET
+
+    def _part(self, i: int, b: Dict[str, Any], cols: int, ctx: "RenderCtx", growing: bool) -> List[str]:
+        p = ctx.pal
+        t = b.get("type")
+        body = b.get("thinking", "") if t == "thinking" else b.get("text", "") if t == "text" else ""
+        if not (body.strip() if t == "thinking" else body):
+            self._tail = 0
+            return []
+        key = (t, body, cols, ctx.show_thinking, ctx.pal_name, growing)
+        hit = self._parts.get(i)
+        if hit is not None and hit[0] == key and not ctx.md_transform:
+            self._tail = hit[2]
+            return hit[1]
+        out: List[str] = []
+        tail = 0
+        if t == "thinking":
+            out.append(fg(p["thinkingText"]) + ITALIC + ("✻ thinking" if ctx.show_thinking else "✻ thinking (ctrl+t to show)") + RESET)
+            if ctx.show_thinking:
+                text = ctx.md(body.strip("\n").rstrip(), "assistant-thinking", self.streaming, cols - 2, self.entry_id)
+                for logical in text.split("\n"):
+                    rows = wrap(self._activity_line(logical.expandtabs(4), p), cols - 2)
+                    tail = len(rows)
+                    out.extend(fg(p["borderMuted"]) + "│ " + RESET + r for r in rows)
+        else:
+            out.extend(render_markdown(ctx.md(body, "assistant", self.streaming, cols, self.entry_id), cols, p))
+        self._parts[i] = (key, out, tail)
+        self._tail = tail
+        return out
+
+    def _view(self) -> List[tuple]:
+        """(content index, part) to show: everything, or only what came after `offset` (a steer split the answer)."""
+        content = self.message.get("content") or []
+        if not self.offset:
+            return list(enumerate(content))
+        n, chars = self.offset
+        out = []
+        for i in range(max(0, n - 1), len(content)):
+            b = content[i]
+            if i == n - 1:
+                field = "thinking" if b.get("type") == "thinking" else "text"
+                b = dict(b, **{field: str(b.get(field) or "")[chars:]})
+            out.append((i, b))
+        return out
 
     def render(self, cols, ctx):
         p = ctx.pal
         m = self.message
         out: List[str] = [""]
-        for b in m.get("content") or []:
-            t = b.get("type")
-            if t == "thinking" and b.get("thinking", "").strip():
-                head = fg(p["thinkingText"]) + ITALIC + ("✻ thinking" if ctx.show_thinking else "✻ thinking (ctrl+t to show)") + RESET
-                out.append(head)
-                if ctx.show_thinking:
-                    for l in wrap_text(ctx.md(b["thinking"].strip(), "assistant-thinking", self.streaming, cols - 2, self.entry_id), cols - 2):
-                        out.append(fg(p["borderMuted"]) + "│ " + RESET + fg(p["thinkingText"]) + ITALIC + l + RESET)
-            elif t == "text" and b.get("text"):
-                out.extend(render_markdown(ctx.md(b["text"], "assistant", self.streaming, cols, self.entry_id), cols, p))
+        view = self._view()
+        stable = 1
+        for k, (i, b) in enumerate(view):
+            last = k == len(view) - 1
+            lines = self._part(i, b, cols, ctx, self.streaming and last)
+            out.extend(lines)
+            if not last:
+                stable = len(out)                  # a finished part: the stream only ever adds to the last one
+            elif b.get("type") == "thinking" and lines:
+                stable = len(out) - max(1, self._tail)   # thinking lines: only the last one can still change
+        # (an extension's markdown transform may draw streaming text differently, so nothing counts as final then)
+        self.stable = stable if self.streaming and not ctx.md_transform else 0
         if self.streaming and len(out) == 1:
             out.append(fg(p["accent"]) + spinner_frame() + RESET + fg(p["muted"]) + " thinking…" + RESET)
         sr = m.get("stopReason")
