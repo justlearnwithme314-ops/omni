@@ -67,7 +67,7 @@ class Capability:
 
 CAPABILITIES: Dict[str, Capability] = {}
 _BUILTIN_MODULES = ["todo", "ask", "fetch", "memory", "task", "skills", "checkpoint", "hashline", "ast", "plan", "search",
-                    "hooks", "hermes_plugins", "tracing", "archive", "durable", "sandbox", "browser", "scheduler", "claude_compat", "openclaw_plugins", "opencode_compat", "prompt_registry", "diagnostics", "reflect", "approvals", "code_exec", "evolution", "code_nav", "rules", "budget", "github", "notify", "workflows", "process", "output", "inspect_file", "extras", "board", "guard", "review", "image_gen", "lsp", "nodes", "resilience", "voice", "polish", "snapcompact", "model_roles", "omp_tools", "mnemopi", "toolsets", "curator", "repo_map", "auto_verify", "worktree", "bridge", "hosts"]
+                    "hooks", "hermes_plugins", "tracing", "archive", "durable", "sandbox", "browser", "scheduler", "claude_compat", "openclaw_plugins", "opencode_compat", "prompt_registry", "diagnostics", "reflect", "approvals", "code_exec", "evolution", "code_nav", "rules", "budget", "github", "notify", "workflows", "process", "output", "inspect_file", "extras", "board", "guard", "review", "image_gen", "lsp", "nodes", "resilience", "voice", "polish", "snapcompact", "model_roles", "omp_tools", "mnemopi", "toolsets", "curator", "repo_map", "auto_verify", "worktree", "bridge", "hosts", "opencode_agent"]
 _loaded = False
 
 

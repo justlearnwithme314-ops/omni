@@ -27,7 +27,7 @@ from ..ai import model_key
 from ..commands import Commands, copy_to_clipboard
 from ..session import bash_execution_to_text
 from ..tools.search import walk_files
-from .blocks import (AssistantBlock, BashBlock, Block, CustomBlock, LinesBlock, NoticeBlock, RenderCtx, SummaryBlock, ToolBlock,
+from .blocks import (RunSummaryBlock, AssistantBlock, BashBlock, Block, CustomBlock, LinesBlock, NoticeBlock, RenderCtx, SummaryBlock, ToolBlock,
                      UserBlock, WelcomeBlock, panel, spinner_frame, text_of, tool_summary)
 from .editor import Editor
 from .term import Key, Terminal
@@ -318,7 +318,9 @@ class InteractiveApp:
             try:
                 fn()
             except Exception as e:
-                self.post(lambda: self.notify(f"{type(e).__name__}: {e}", "error"))
+                # bind the text now: Python deletes `e` when the except block ends, and the lambda runs later
+                text = f"{type(e).__name__}: {e}"
+                self.post(lambda: self.notify(text, "error"))
         threading.Thread(target=run, name=name, daemon=True).start()
 
     # ======================================================================================== port
@@ -666,7 +668,9 @@ class InteractiveApp:
             self.run_started = self.last_event_at = now
             self.activity = None
             self.running_tools.clear()
+            self.run_tools, self.run_files, self.run_failed = {}, set(), 0
         elif t == "agent_settled":
+            self.summarize_run(now)
             self.working = False
             self.activity = None
             self.running_tools.clear()
@@ -757,6 +761,9 @@ class InteractiveApp:
             tb.started = time.time()
             tb.touch()
             self.running_tools[ev["toolCallId"]] = (tool_summary(ev["toolName"], tb.args, s.cwd), tb.started)
+            rt = getattr(self, "run_tools", None)
+            if rt is not None:
+                rt[ev["toolName"]] = rt.get(ev["toolName"], 0) + 1
         elif t == "tool_execution_update":
             tb = self.tool_blocks.get(ev["toolCallId"])
             if tb:
@@ -765,6 +772,11 @@ class InteractiveApp:
         elif t == "tool_execution_end":
             self.running_tools.pop(ev["toolCallId"], None)
             tb = self.tool_blocks.get(ev["toolCallId"])
+            if getattr(self, "run_tools", None) is not None:
+                self.run_failed += bool(ev.get("isError"))
+                path = (tb.args if tb else {}).get("path") or (tb.args if tb else {}).get("file_path")
+                if not ev.get("isError") and path and str(ev.get("toolName") or "").lower() in self.EDIT_TOOLS:
+                    self.run_files.add(str(path))
             if tb:
                 tb.result = ev.get("result")
                 tb.status = "error" if ev.get("isError") else "done"
@@ -1302,7 +1314,8 @@ class InteractiveApp:
                 self.notify("pasted images can't steer a running turn - send after it finishes (Esc stops it)", "warning")
                 return
             if s.steer(stripped):
-                self.toast = ("sent to Claude Code - it reads it after its current step", "info", time.time() + 3)
+                who = "OpenCode" if (s.model or {}).get("api") == "acp" else "Claude Code"
+                self.toast = (f"sent to {who} - it reads it after its current step", "info", time.time() + 3)
             else:
                 self.toast = ("message will steer the current run after its current step", "info", time.time() + 2)
             return
@@ -1665,6 +1678,28 @@ class InteractiveApp:
             return f"{secs}s"
         return f"{secs // 60}m{secs % 60:02d}s" if secs < 3600 else f"{secs // 3600}h{secs % 3600 // 60:02d}m"
 
+    EDIT_TOOLS = {"edit", "write", "multiedit", "multi_edit", "apply_patch", "notebookedit", "hashline_edit"}
+
+    def summarize_run(self, now: float) -> None:
+        """For models Omni drives itself: what the run did, under its last answer (`45s · 6 tools: 3 bash, 2 read ·
+        2 files edited`). Claude Code's answers bring their own, with exact line counts."""
+        tools = getattr(self, "run_tools", None)
+        if not tools or not self.run_started:
+            return
+        last = next((b for b in reversed(self.blocks) if isinstance(b, AssistantBlock)), None)
+        if last is None or last.message.get("turnSummary"):
+            return
+        n = sum(tools.values())
+        top = sorted(tools.items(), key=lambda kv: (-kv[1], kv[0]))
+        parts = [self.clock(now - self.run_started),
+                 f"{n} tool{'s' * (n != 1)}: " + ", ".join(f"{c} {k}" for k, c in top[:4]) + (f", +{len(top) - 4} more" if len(top) > 4 else "")]
+        if self.run_files:
+            parts.append(f"{len(self.run_files)} file{'s' * (len(self.run_files) != 1)} edited")
+        if self.run_failed:
+            parts.append(f"{self.run_failed} failed")
+        self.blocks.append(RunSummaryBlock(" · ".join(parts)))   # a block of its own: the answer may be in scrollback
+        self.run_tools = None
+
     def working_status(self, now: float) -> str:
         """`working 1m23s · ▸ Bash: npm test 45s · Running the tests`: how long this run has taken, what runs now and
         for how long, and a warning when nothing has come in for a while - so a slow step is told apart from a hang."""
@@ -1684,10 +1719,25 @@ class InteractiveApp:
             dur = now - since
             out += sep + fg(p["warning"] if dur >= self.SLOW_TOOL_WARN else p["text"]) + "▸ " + truncate(tool, 60) + \
                 " " + self.clock(dur) + RESET + (fg(p["dim"]) + f" +{more} more" + RESET if more else "")
+        elif a.get("retry"):                            # Claude Code is waiting to retry a failed API call
+            out += sep + fg(p["warning"]) + "↻ " + truncate(str(a["retry"]), 50) + RESET
         elif a.get("phase"):
             phase = str(a["phase"])
             label = f"preparing {a.get('label') or 'a tool'}" if phase == "preparing" else self.PHASES.get(phase, phase)
+            if phase == "thinking" and int(a.get("thinkTokens") or 0) > 0:
+                n = int(a["thinkTokens"])
+                label += f" ~{n / 1000:.1f}k tok" if n >= 1000 else f" ~{n} tok"
             out += sep + fg(p["text"]) + label + " " + self.clock(now - float(a.get("since") or now)) + RESET
+        bgs = a.get("background") or []
+        if bgs:
+            out += sep + fg(p["accentAlt"]) + f"⧗ {len(bgs)} in background" + RESET
+        done = int(a.get("done") or 0)
+        edits = a.get("edits") or [0, 0, 0]
+        if done:
+            out += sep + fg(p["dim"]) + f"{done} tool{'s' * (done != 1)}" + RESET
+        if edits and edits[0]:
+            out += (fg(p["dim"]) + f", {edits[0]} file{'s' * (edits[0] != 1)} " + fg(p["toolDiffAdded"]) + f"+{edits[1]}" +
+                    " " + fg(p["toolDiffRemoved"]) + f"−{edits[2]}" + RESET)
         step = self.plan_step()
         if step:
             out += sep + fg(p["accentAlt"]) + truncate(step, 60) + RESET

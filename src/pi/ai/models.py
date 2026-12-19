@@ -39,6 +39,8 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
     "faux": {"api": "faux", "baseUrl": "", "env": [], "noAuth": True},
     # runs the official `claude` program (Claude Code), signed in on its own; see src/pi/ai/claude_cli.py
     "claude-cli": {"api": "claude-cli", "baseUrl": "", "env": [], "noAuth": True},
+    # runs the OpenCode program (`opencode acp`, Agent Client Protocol); see src/pi/ai/acp_client.py
+    "opencode-cli": {"api": "acp", "baseUrl": "", "env": [], "noAuth": True},
 }
 
 
@@ -105,6 +107,8 @@ BUILTIN_MODELS: List[Dict[str, Any]] = [
     _m("claude-cli", "haiku", "Claude Haiku via Claude Code", 200_000, 32_000, 0, 0, reasoning=True),
     _m("claude-cli", "sonnet", "Claude Sonnet via Claude Code", 200_000, 64_000, 0, 0, reasoning=True),
     _m("claude-cli", "opus", "Claude Opus via Claude Code", 200_000, 32_000, 0, 0, reasoning=True),
+    # OpenCode's own free model; /model lists everything OpenCode offers once it has been asked (`opencode models`)
+    dict(_m("opencode-cli", "opencode/big-pickle", "Big Pickle via OpenCode", 200_000, 32_000, 0, 0), cliModel="opencode/big-pickle"),
 ]
 
 # Omni aliases (kept compatible with src/providers/router.py MODEL_ALIASES)
@@ -139,7 +143,7 @@ def resolve_config_value(value: Optional[str]) -> Optional[str]:
 
 
 # providers whose discovered roster replaces the bundled list (see ModelRegistry._merge_discovered)
-AUTHORITATIVE_DISCOVERY = {"google-antigravity"}
+AUTHORITATIVE_DISCOVERY = {"google-antigravity", "opencode-cli"}
 
 
 class ModelRegistry:

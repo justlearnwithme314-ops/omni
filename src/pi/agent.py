@@ -488,6 +488,15 @@ class AgentSession:
         self.shadowed_skills: List[res.Skill] = []
         self.shadowed_templates: List[res.PromptTemplate] = []
         cap_roots = [str(p) for p in self.caps.skill_roots()]  # other harnesses' skill folders (skills-universal)
+        # the Claude apps' synced skills use tools only those apps have: listed only when asked for
+        res.CLAUDE_APP_SKILLS = bool(self.settings.get("claudeAppSkills"))
+        from .skill_library import enabled as library_skills
+        try:
+            library_roots = [str(d) for _n, _d, d in library_skills(self.settings.get("skillLibrary"), self.profile)]
+        except Exception as e:
+            library_roots = []
+            diag.append(f"skill library: {e}")
+        cap_roots += library_roots
         if self.profile.get("bundled_skills"):
             from .profiles import PROJECT_ROOT
             bundled = PROJECT_ROOT / "skills"
@@ -499,6 +508,11 @@ class AgentSession:
         self.skills = self.caps.filter_skills(self.skills, diag)
         if self.opts.no_skills and self.opts.skills:
             self.skills = res.discover_skills(self.cwd, Path("/nonexistent"), False, self.opts.skills, diag)
+        if self.opts.no_skills and library_roots and not self._no_skills_flag:
+            # a profile without skills still gets the library skills you switched on by name (--no-skills does not)
+            have = {sk.name for sk in self.skills}
+            self.skills += [sk for sk in res.discover_skills(self.cwd, Path("/nonexistent"), False, library_roots, diag)
+                            if sk.name not in have]
         self.templates = [] if self.opts.no_prompt_templates else res.discover_templates(
             self.cwd, self.agent_dir, self.trusted, list(self.settings.get("prompts") or []) + pkg_prompts + self.opts.prompt_templates,
             self.shadowed_templates)
@@ -884,10 +898,16 @@ class AgentSession:
         """Steer the running work. With a claude-cli model the message goes straight into the running Claude Code
         turn, which reads it after its current step and carries on; True then. Otherwise (False) it waits in the
         steering queue for the end of the current step - with other models, the next tool result."""
-        if self.is_streaming and (self.model or {}).get("api") == "claude-cli":
-            from .ai.claude_cli import steer_live
+        api = (self.model or {}).get("api")
+        if self.is_streaming and api in ("claude-cli", "acp"):
             content = self.expand_input(text)
-            if steer_live(str(self.sessions.session_id), content):
+            if api == "claude-cli":
+                from .ai.claude_cli import steer_live
+                taken = steer_live(str(self.sessions.session_id), content)
+            else:                                       # OpenCode (ACP): into the running turn as well
+                from .ai.acp_client import steer_live as acp_steer
+                taken = acp_steer(str(self.model.get("provider")), str(self.sessions.session_id), content)
+            if taken:
                 # in the transcript and the session now; the next request sends only what comes after the answer
                 self._append_message({"role": "user", "content": content, "timestamp": now_ms(), "steered": True})
                 return True
@@ -1159,16 +1179,45 @@ class AgentSession:
         """Claude Code (claude-cli models) asks to use a tool: ask the user in Omni's window."""
         from .ai.claude_cli import describe_request
         allowed = self.__dict__.setdefault("_claude_allowed_tools", set())
+        what = describe_request(tool, tool_input)
         if tool in allowed:
             return {"behavior": "allow"}
         choices = ["Allow once", f"Allow {tool} for the rest of this session", "Deny"]
-        pick = self.ui.ext_select(title=f"Claude Code wants to use {describe_request(tool, tool_input)}", options=choices)
+        pick = self.ui.ext_select(title=f"Claude Code wants to use {what}", options=choices)
+
+        def shown(text: str, level: str = "info") -> None:
+            self._notify({"type": "notice", "level": level, "message": f"Claude Code permission - {text}: {what[:160]}"})
         if pick == choices[0]:
+            shown("allowed once")
             return {"behavior": "allow"}
         if pick == choices[1]:
             allowed.add(tool)
+            shown(f"{tool} allowed for this session")
             return {"behavior": "allow"}
-        return {"behavior": "deny", "message": "The user denied this in Omni."}
+        if pick == choices[2]:
+            shown("denied by you", "warning")
+            return {"behavior": "deny", "message": "The user denied this in Omni."}
+        shown("question closed without an answer, so it was not allowed", "warning")
+        return {"behavior": "deny", "message": "The user closed the permission question in Omni without answering (perhaps "
+                                               "by accident). Do not treat this as a denial: ask again, or explain what you "
+                                               "need and wait for the user."}
+
+    def _acp_approve(self, title: str, tool_input: Dict[str, Any], kind: str = "") -> Dict[str, Any]:
+        """OpenCode (ACP) asks before running something: ask the user in Omni's window."""
+        allowed = self.__dict__.setdefault("_acp_allowed_kinds", set())
+        what = kind or title
+        if what in allowed:
+            return {"behavior": "allow"}
+        detail = next((str(tool_input[k]) for k in ("command", "path", "filePath", "url", "pattern") if tool_input.get(k)), "")
+        choices = ["Allow once", f"Allow {what} for the rest of this session", "Deny"]
+        pick = self.ui.ext_select(title=f"OpenCode wants to run {title}" + (f": {detail[:200]}" if detail and detail not in title else ""),
+                                  options=choices)
+        if pick == choices[0]:
+            return {"behavior": "allow"}
+        if pick == choices[1]:
+            allowed.add(what)
+            return {"behavior": "allow", "always": True}
+        return {"behavior": "deny"}
 
     def _say(self, text: str, level: str = "info") -> None:
         for name, call in (("ext_notify", lambda f: f(message=text, type=level)), ("notify", lambda f: f(text, level))):
@@ -1198,13 +1247,32 @@ class AgentSession:
 
     def claude_prompt_append(self) -> str:
         """What a claude-cli model gets after Claude Code's own system prompt: APPEND_SYSTEM.md / --append-system-prompt,
-        the profile's prompt_append and its capabilities' notes - not Omni's base prompt, skills or context files
-        (Claude Code has its own)."""
+        the profile's prompt_append and its capabilities' notes, and the skills Claude Code would not find itself (all
+        of Omni's in minimal mode, otherwise the ones outside .claude/skills, such as the skill library) - not Omni's
+        base prompt or context files (Claude Code has its own)."""
         o = self.prompt_options()
         text = (o.append_system_prompt or "").strip()
         if text and self.claude_bridged_tools():
             text += "\n\nOmni's tools named here are available to you as mcp__omni__<name> (for example mcp__omni__todo)."
+        skills = self.skills_for_claude()
+        if skills:
+            text = (text + "\n\n" if text else "") + res.format_skills_for_prompt(skills, "read").strip().replace(
+                "Use the read tool", "Use the Read tool")
         return text
+
+    def skills_for_claude(self) -> List[res.Skill]:
+        """Omni's skills that Claude Code does not load on its own."""
+        if self.claude_cli_settings().get("minimal"):
+            return list(self.skills)                    # minimal mode: Claude Code loads no skills of its own
+        own = [Path.home() / ".claude" / "skills", Path(self.cwd) / ".claude" / "skills"]
+
+        def native(sk: Any) -> bool:
+            try:
+                p = Path(str(sk.file_path)).resolve()
+                return any(p.is_relative_to(r.resolve()) for r in own)
+            except (OSError, ValueError):
+                return False
+        return [sk for sk in self.skills if not native(sk)]
 
     def claude_cli_settings(self) -> Dict[str, Any]:
         """claudeCli settings for this session: the profile's own "claudeCli" defaults (its subagents, which Omni tools
@@ -1356,6 +1424,12 @@ class AgentSession:
                     self._record_claude_settings()
                     if getattr(self.ui, "has_ui", False):  # its permission questions come to you here
                         options["claudeApprover"] = self._claude_approve
+                elif model.get("api") == "acp":          # OpenCode: runs in this session's folder, with its own tools
+                    options.update({"cwd": self.cwd, "sessionKey": self.sessions.session_id, "agentDir": str(self.agent_dir),
+                                    "acpSettings": self.settings.get("opencodeCli") or {},
+                                    "addDirs": list(getattr(self, "_extra_dirs", []) or [])})
+                    if getattr(self.ui, "has_ui", False):  # its permission questions come to you here
+                        options["acpApprover"] = self._acp_approve
                 elif model.get("api") in ("openai-codex-responses", "github-copilot"):  # ChatGPT workspace / GHE host
                     extra = self.auth.credential_extra(model["provider"])
                     options.update({k: extra[k] for k in ("accountId", "enterpriseUrl") if extra.get(k)})
@@ -1719,7 +1793,7 @@ class AgentSession:
         c = self.settings.get("compaction") or {}
         if not c.get("enabled", True) or not self.model:
             return False
-        if self.model.get("api") == "claude-cli":       # Claude Code compacts its own context (claudeCli.compactWindow)
+        if self.model.get("api") in ("claude-cli", "acp"):   # Claude Code / OpenCode compact their own context
             return False
         u = self.context_usage()
         return bool(u["contextWindow"]) and u["tokens"] > u["contextWindow"] - int(c.get("reserveTokens", 16384))
@@ -1819,7 +1893,8 @@ class AgentSession:
         else:
             known = sorted({m["provider"] for m in self.registry.all() if m.get("provider") != "faux"})
             ref_ext = set(getattr(self.ext, "refreshable_providers", ()))
-            targets = [p for p in known if p in ref_ext or self.auth.has_auth(p)]
+            targets = [p for p in known if p in ref_ext or self.auth.has_auth(p)
+                       or self.registry.provider_info(p).get("api") == "acp"]   # OpenCode: `opencode models`
         updated: List[Dict[str, Any]] = []
         errors: Dict[str, str] = {}
         for prov in targets:

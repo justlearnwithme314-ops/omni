@@ -218,6 +218,9 @@ def _git_root(start: Path) -> Optional[Path]:
         cur = cur.parent
 
 
+CLAUDE_APP_SKILLS = False   # settings.json `claudeAppSkills`: also list ~/.claude/skills/synced (made for the Claude apps)
+
+
 def skill_roots(cwd: str, agent: Path, trusted: bool, extra: List[str]) -> List[Tuple[Path, str]]:
     roots: List[Tuple[Path, str]] = [(Path(agent) / "skills", "user"), (Path.home() / ".agents" / "skills", "user")]
     if trusted:
@@ -275,9 +278,12 @@ def discover_skills(cwd: str, agent: Path, trusted: bool, extra: List[str], diag
             continue
         if not root.is_dir():
             continue
+        claude_home = root.parts[-2:] == (".claude", "skills")
         for dirpath, dirnames, filenames in os.walk(root):
             # hidden folders are not skills: Claude Code keeps deleted ones in ~/.claude/skills/.trash/
             dirnames[:] = [d for d in dirnames if d != "node_modules" and not d.startswith(".")]
+            if claude_home and not CLAUDE_APP_SKILLS and Path(dirpath) == root and "synced" in dirnames:
+                dirnames.remove("synced")       # skills synced from claude.ai, written for the Claude apps' own tools
             if "SKILL.md" in filenames:
                 add(load_skill_file(Path(dirpath) / "SKILL.md", source, diagnostics))
                 dirnames[:] = []  # a skill's own subfolders are its resources

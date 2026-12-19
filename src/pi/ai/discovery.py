@@ -515,6 +515,7 @@ def refresh_provider(
     info = session.registry.provider_info(provider)
     if provider == "faux":
         return {"ok": True, "provider": provider, "count": 1, "cached": True}
+    acp = str(info.get("api") or "") == "acp"
 
     cache = load_cached_catalog(session.agent_dir)
     entry = cache.get(provider)
@@ -544,7 +545,11 @@ def refresh_provider(
         return {"ok": False, "provider": provider, "error": f"not signed in to {provider}"}
 
     try:
-        if provider == "google-antigravity" or api == "google-antigravity":
+        if acp:                                         # an ACP agent (OpenCode) lists its own models
+            from .acp_client import list_models
+            settings = session.settings.get("opencodeCli") if hasattr(session, "settings") else None
+            models = list_models(provider, settings if isinstance(settings, dict) else None)
+        elif provider == "google-antigravity" or api == "google-antigravity":
             extra = session.auth.credential_extra(provider)
             proj = str(extra.get("projectId") or "aicode-consumers")
             models = fetch_google_antigravity_models(str(key or ""), proj, base_url=base_url)

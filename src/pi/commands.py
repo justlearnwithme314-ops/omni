@@ -72,6 +72,8 @@ OMNI_EXTRAS: List[Tuple[str, str, Optional[str]]] = [
     ("handoff", "Summarise this session and continue in a fresh one", "[what to focus on]"),
     ("agents", "Live status of all subagents (Omni task + Claude CLI); /agents show <id|main> for a transcript tail; "
                "/agents named lists the named subagents", "[show <id|main> | named]"),
+    ("skills", "List the skills the model is offered; `library` shows optional ones, `enable`/`disable <name|all>` switches them",
+     "[search | library | enable <name|all> | disable <name|all>]"),
     ("loop", "Run a prompt several times in a row (stops on interrupt or when the reply contains DONE)", "<times> <prompt>"),
     ("commands", "Command sources: pick which extension/prompt/skill a duplicate /command runs, rename prefixes",
      "[list|conflicts|prefer <name> <prefix:name>|prefix <source> <new>|reset]"),
@@ -943,8 +945,13 @@ class Commands:
         if s.model is None:
             self.port.notify("No model selected.", "warning")
             return None
+        options = {"apiKey": s.auth.get_api_key(s.model["provider"]), "maxTokens": max_tokens,
+                   # agent-style providers (claude-cli) answer it as a one-off side question, without tools
+                   "sideCall": True, "cwd": s.cwd}
+        if s.model.get("api") == "claude-cli" and hasattr(s, "claude_cli_settings"):
+            options["claudeCli"] = s.claude_cli_settings()
         msg = complete(s.model, {"systemPrompt": system, "tools": [], "messages": [{"role": "user", "content": user, "timestamp": 0}]},
-                       {"apiKey": s.auth.get_api_key(s.model["provider"]), "maxTokens": max_tokens})
+                       options)
         if msg.get("stopReason") == "error":
             self.port.notify(f"Model error: {msg.get('errorMessage') or 'unknown'}", "error")
             return None
@@ -975,6 +982,62 @@ class Commands:
         if self.s.new_session():
             self.port.reset_transcript()
             self.s.prompt("Continue this work from the handoff note below.\n\n" + doc)
+
+    def cmd_skills(self, args: str) -> None:
+        """`/skills [search]` lists the skills the model is offered; `/skills library` the optional library;
+        `/skills enable|disable <names|all>` switches library skills on or off (settings.json `skillLibrary`)."""
+        from . import skill_library as lib
+        s = self.s
+        parts = args.split()
+        sub = parts[0].lower() if parts else ""
+        if sub in ("enable", "disable", "on", "off"):
+            on = sub in ("enable", "on")
+            if len(parts) < 2:
+                self.port.notify(f"Usage: /skills {sub} <name ...|all>  (see /skills library)", "error")
+                return
+            value, changed, unknown = lib.set_enabled(s.settings.get("skillLibrary"), parts[1:], on)
+            if unknown:
+                self.port.notify(f"Not in the skill library: {', '.join(unknown)}. /skills library lists them.", "error")
+            if not changed:
+                if not unknown:
+                    self.port.notify("Nothing to change: " + ("already on." if on else "already off."), "info")
+                return
+            s.settings.set_global("skillLibrary", value)
+            try:
+                s.settings.reload()
+                s.load_resources()                      # the model sees the new list from the next message
+                s.last_system_prompt = s.system_prompt()
+            except Exception as e:
+                self.port.notify(f"Saved, but reloading skills failed ({e}); /reload applies it.", "warning")
+                return
+            claude = (s.model or {}).get("api") == "claude-cli"
+            self.port.notify(f"Skill{'s' * (len(changed) != 1)} {'on' if on else 'off'}: {', '.join(changed)}. Works with every "
+                             "model; " + ("Claude Code keeps a conversation's instructions, so it sees the change from your "
+                                          "next /new conversation." if claude else "applies from the next message."), "success")
+            return
+        if sub == "library":
+            on = {n for n, _d, _p in lib.enabled(s.settings.get("skillLibrary"), s.profile)}
+            loaded = {sk.name for sk in s.skills}
+            rows = []
+            for name, desc, _path in lib.available():
+                mark = "✓" if name in on and name in loaded else ("~" if name in on else " ")
+                short = desc.split(". ")[0].rstrip(".")
+                rows.append(f"{mark} {name:<16} {short[:110]}")
+            if not rows:
+                self.port.notify(f"No skill library found at {lib.LIBRARY}.", "warning")
+                return
+            hidden = [n for n in on if n not in loaded]
+            self.port.notify("Skill library (✓ on" + (", ~ on but hidden on this machine" if hidden else "") +
+                             "; /skills enable <name|all>, /skills disable <name|all>):\n" + "\n".join(rows), "info")
+            return
+        q = args.strip().lower()
+        items = [sk for sk in s.skills if not q or q in sk.name.lower() or q in sk.description.lower()]
+        if not items:
+            self.port.notify((f"No skills match '{args.strip()}'." if q else "No skills loaded.") +
+                             " /skills library shows optional ones you can switch on.", "info")
+            return
+        self.port.notify("\n".join(f"- {sk.name}: {sk.description[:140]}" + (" [library]" if lib.is_library_skill(sk.file_path) else "")
+                                    for sk in items) + "\n/skills library shows optional ones you can switch on.", "info")
 
     def cmd_agents(self, args: str) -> None:
         parts = args.split()

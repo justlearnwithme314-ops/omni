@@ -55,6 +55,11 @@ def turn(prompt):
         out({"type": "control_request", "request_id": "cr1", "request": {"subtype": "hook_callback"}})
         out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b1", "is_error": True,
              "content": "\nmake: *** No rule to make target\nmore"}]}})
+        out({"type": "assistant", "message": {"id": "e0", "content": [{"type": "tool_use", "id": "e1", "name": "Edit",
+             "input": {"file_path": "map.c", "old_string": "line three", "new_string": "line THREE"}}]}})
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "content": "updated"}]},
+             "tool_use_result": {"filePath": "map.c", "structuredPatch": [{"oldStart": 2, "oldLines": 3, "newStart": 2, "newLines": 3,
+                 "lines": [" line two", "-line three", "+line THREE", " line four"]}]}})
         out({"type": "assistant", "message": {"id": "a2", "content": [{"type": "tool_use", "id": "g1", "name": "Agent", "input": {"description": "find the map loader"}}]}})
         out({"type": "assistant", "parent_tool_use_id": "g1", "message": {"id": "s1", "content": [{"type": "text", "text": "Looking at the loader."},
              {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": "map.c"}}]}})
@@ -564,6 +569,8 @@ class TestClaudeCliVisibility(Round):
         self.assertIn("I should build first.\n▸ Bash: make -j8  ✗ ", thoughts)   # its result on the tool's own line
         self.assertIn("make: *** No rule to make target", thoughts)              # first line of the error
         self.assertIn("▸ Agent(general): find the map loader\n", thoughts)
+        self.assertIn("▸ Edit: map.c  ✓ ", thoughts)                             # an edit: exact counts and the lines
+        self.assertIn(" · +1 −1\n  ┊  2 line two\n  ┊- 3 line three\n  ┊+ 3 line THREE\n  ┊  4 line four\n", thoughts)
         self.assertIn("  ↳ Looking at the loader.\n  ↳ ▸ Read: map.c  ✓ ", thoughts)  # the subagent, indented
         self.assertIn("· 1 line\n", thoughts)                                    # what the tool returned
         phases = [a["phase"] for a in acts]
@@ -645,12 +652,34 @@ class TestClaudeCliVisibility(Round):
                       "input": {"todos": [{"id": "a", "content": "One", "status": "in_progress"}]}}, False)
         self.assertEqual([t["content"] for t in f.plan], ["One"])
 
+    def test_edits_show_their_diff(self):
+        from src.pi.ai.stream import _Builder
+        def run(result, args, name="Edit", lines=claude_cli.DIFF_PREVIEW_LINES):
+            b = _Builder({"id": "x"})
+            f = claude_cli._Feed(b, "", lines)
+            f.tool_start({"type": "tool_use", "id": "t", "name": name, "input": args}, False)
+            f.tool_end({"tool_use_id": "t", "content": "ok"}, result)
+            return b.content[-1]["thinking"]
+        patch = {"structuredPatch": [{"oldStart": 10, "oldLines": 3, "newStart": 10, "newLines": 14,
+                                      "lines": [" a"] + [f"+new {i}" for i in range(12)] + ["-old", " b"]}]}
+        out = run(patch, {"file_path": "x.c", "old_string": "old", "new_string": "new"})
+        self.assertIn(" · +12 −1\n", out)
+        self.assertIn("  ┊  10 a\n  ┊+ 11 new 0\n", out)
+        self.assertIn("  ┊… 3 more changed lines\n", out)                       # 10 shown of 13
+        created = run({"type": "create", "content": "x\ny\n", "structuredPatch": []}, {"file_path": "n.c", "content": "x\ny\n"}, "Write")
+        self.assertIn(" · +2\n  ┊+ 1 x\n  ┊+ 2 y\n", created)
+        fallback = run(None, {"file_path": "x.c", "old_string": "a\nb", "new_string": "a\nB"})   # no patch sent: from the call
+        self.assertIn(" · +1 −1\n  ┊-   b\n  ┊+   B\n", fallback)
+        counts_only = run(patch, {"file_path": "x.c"}, lines=0)
+        self.assertIn(" · +12 −1\n", counts_only)
+        self.assertNotIn("┊", counts_only)
+
     def test_tool_lines_say_what_each_call_does(self):
         L = claude_cli._tool_label
         cwd = os.path.abspath("proj")
         self.assertEqual(L({"name": "Read", "input": {"file_path": os.path.join(cwd, "src", "a.c"), "offset": 10, "limit": 5}}, cwd),
                          "Read: src/a.c:10-14")
-        self.assertEqual(L({"name": "Edit", "input": {"file_path": "a.c", "old_string": "x\ny", "new_string": "z"}}), "Edit: a.c (−2 +1 lines)")
+        self.assertEqual(L({"name": "Edit", "input": {"file_path": "a.c", "old_string": "x\ny", "new_string": "z"}}), "Edit: a.c")
         self.assertEqual(L({"name": "Bash", "input": {"command": "make\n -j8", "description": "Build"}}), "Bash: make -j8  — Build")
         self.assertEqual(L({"name": "Grep", "input": {"pattern": "load", "path": "src", "glob": "*.c"}}), "Grep: /load/ in src glob=*.c")
         self.assertEqual(L({"name": "mcp__omni__todo", "input": {}}), "omni todo")
@@ -663,6 +692,67 @@ class TestClaudeCliVisibility(Round):
         for name in ("sonnet-dev", "haiku-worker", "opus-architect"):
             self.assertIn(name, prof["prompt_append"])
             self.assertTrue(agents[name]["description"] and agents[name]["prompt"] and agents[name]["model"])
+
+
+class TestTurnActivity(unittest.TestCase):
+    """What Claude Code reports besides the model's stream: background tasks, retries, limits, the turn's summary."""
+
+    def feed(self):
+        from src.pi.ai.stream import _Builder
+        b = _Builder({"id": "x"})
+        return b, claude_cli._Feed(b, "")
+
+    def test_background_tasks_retries_limits_and_needs_action(self):
+        b, f = self.feed()
+        f.system({"subtype": "task_started", "task_id": "t1", "is_backgrounded": True, "description": "npm run dev"})
+        self.assertEqual(f.activity_now()["background"], ["npm run dev"])
+        f.system({"subtype": "task_started", "task_id": "t2", "is_backgrounded": False, "description": "ls"})
+        f.system({"subtype": "api_retry", "attempt": 2, "max_retries": 10, "retry_delay_ms": 4000, "error": "overloaded"})
+        self.assertEqual(f.activity_now()["retry"], "API retry 2/10 in 4.0s (overloaded)")
+        f.system({"subtype": "thinking_tokens", "estimated_tokens": 240})
+        self.assertEqual(f.activity_now()["thinkTokens"], 240)
+        f.system({"subtype": "task_notification", "task_id": "t1", "status": "completed"})
+        self.assertEqual(f.activity_now()["background"], [])
+        self.assertEqual(f.rate_limit({"status": "allowed", "rateLimitType": "five_hour",
+                                       "unifiedWindows": {"five_hour": {"utilization": 0.4}}}), [])
+        f.rate_limit({"status": "allowed", "rateLimitType": "five_hour", "unifiedWindows": {"five_hour": {"utilization": 0.93}}})
+        self.assertEqual(f.rate_limit({"status": "rejected", "rateLimitType": "five_hour"}), [])   # once a turn
+        f.system({"subtype": "post_turn_summary", "needs_action": "Restart the dev server."})
+        f.system({"subtype": "post_turn_summary", "needs_action": ""})
+        text = b.content[-1]["thinking"]
+        self.assertIn("⧗ background: npm run dev\n", text)
+        self.assertNotIn("background: ls", text)                                  # foreground tasks are tool lines
+        self.assertIn("↻ API retry 2/10 in 4.0s (overloaded)\n", text)
+        self.assertIn("✓ background done: npm run dev · ", text)
+        self.assertIn("⚠ Claude 5-hour limit 93% used\n", text)
+        self.assertIn("⚑ needs you: Restart the dev server.\n", text)
+
+    def test_the_turn_summary_counts_tools_edits_failures_and_cost(self):
+        _b, f = self.feed()
+        patch = {"filePath": "a.c", "structuredPatch": [{"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 2,
+                                                          "lines": ["-x", "+y", "+z"]}]}
+        for i, (name, args, res, err) in enumerate([
+                ("Edit", {"file_path": "a.c"}, patch, False), ("Edit", {"file_path": "a.c"}, patch, False),
+                ("Read", {"file_path": "b.c"}, None, True), ("Bash", {"command": "make"}, None, False),
+                ("mcp__omni__todo", {"action": "list"}, None, False)]):
+            f.tool_start({"type": "tool_use", "id": str(i), "name": name, "input": args}, False)
+            f.tool_end({"tool_use_id": str(i), "content": "ok", "is_error": err}, res)
+        f.result({"num_turns": 4, "total_cost_usd": 0.0123, "usage": {"output_tokens": 1520},
+                  "permission_denials": [{"tool_name": "Write"}]})
+        line = f.summary_line()
+        self.assertIn(" · 4 model calls · 5 tools: 2 Edit, 1 Bash, 1 Read, 1 todo · 1 file +4 −2 · 1 failed · "
+                      "1 denied (Write) · 1.5k tokens out · $0.0123", line)
+        self.assertEqual(f.activity_now()["edits"], [1, 4, 2])
+        self.assertEqual(f.activity_now()["done"], 5)
+
+    def test_a_finished_answer_carries_its_summary(self):
+        from src.pi.tui.blocks import AssistantBlock, RenderCtx
+        from src.pi.tui.theme import palette_for
+        from src.pi.tui.text import strip
+        m = {"role": "assistant", "content": [{"type": "text", "text": "Done."}],
+             "turnSummary": "3.1s · 2 tools: 1 Edit, 1 Read · 1 file +4 −2"}
+        lines = [strip(x) for x in AssistantBlock(m).lines(80, RenderCtx(palette_for("omni"), "omni", False, True))]
+        self.assertIn("■ 3.1s · 2 tools: 1 Edit, 1 Read · 1 file +4 −2", lines)
 
 
 import unittest.mock  # noqa: E402

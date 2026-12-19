@@ -1162,7 +1162,15 @@ def _stream_claude_cli(model, context, options):
     return stream_claude_cli(model, context, options)
 
 
-register_api("claude-cli", _stream_claude_cli)         # the official `claude` program (Claude Code) as a model
+register_api("claude-cli", _stream_claude_cli)
+
+
+def _stream_acp(model, context, options):
+    from .acp_client import stream_acp
+    return stream_acp(model, context, options)
+
+
+register_api("acp", _stream_acp)                     # ACP coding agents (OpenCode) as models         # the official `claude` program (Claude Code) as a model
 
 
 def stream(model: Dict[str, Any], context: Dict[str, Any], options: Dict[str, Any]) -> Iterator[Dict[str, Any]]:

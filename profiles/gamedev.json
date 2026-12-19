@@ -1,13 +1,24 @@
 {
   "name": "gamedev",
   "extends": "pure",
-  "description": "Lean game development on claude-cli: Claude Code's own tools and subagents (scout, haiku-worker, sonnet-dev, opus-architect, defined below under claudeCli.agents), plus Omni's todo list, on Claude models only. No free-model groups, MCP or templates; only game-related skills are active.",
+  "description": "Lean game development on claude-cli: Claude Code's own tools and subagents (scout, haiku-worker, sonnet-dev, opus-architect, defined below under claudeCli.agents), plus Omni's todo list, on Claude models, plus OpenCode (opencode_task) for cheap, well-specified side jobs. No free-model groups, MCP or templates; only game-related skills are active.",
   "accent": "#e0af68",
   "tools": "read,bash,edit,write,grep,find,ls",
   "context_files": true,
   "skills": true,
-  "skills_allow": ["gamedev-agentic", "*game*", "desc:game"],
-  "capabilities": ["task", "todo", "checkpoint", "secrets", "skills-universal"],
+  "skills_allow": [
+    "gamedev-agentic",
+    "*game*",
+    "desc:game"
+  ],
+  "capabilities": [
+    "task",
+    "todo",
+    "checkpoint",
+    "secrets",
+    "skills-universal",
+    "opencode"
+  ],
   "model_roles": {
     "smol": "claude-cli/haiku",
     "task": "claude-cli/sonnet",
@@ -15,27 +26,49 @@
   },
   "claudeCli": {
     "claudeMd": true,
-    "omniTools": ["todo"],
+    "omniTools": [
+      "todo",
+      "opencode_task"
+    ],
     "agents": {
       "sonnet-dev": {
         "description": "Implements one well-specified game feature or fix (code plus one focused test) in the folder or worktree it is given. Use for parallel tracks or larger self-contained changes, not for small edits.",
         "prompt": "You implement exactly the feature or fix you are given, in the folder you are given. Read only what you need (Grep, then Read with offset/limit); never read build output or vendored code. Put new code in new files where the project has a registration seam, with at most one hook line in shared files. Check your work only with the project's quiet compile/check wrapper; do not run full builds or the whole test suite. End with a report of at most 200 words: what changed (file:line), how to see it in game, anything left undone.",
-        "tools": ["Read", "Edit", "Write", "Glob", "Grep", "Bash"],
+        "tools": [
+          "Read",
+          "Edit",
+          "Write",
+          "Glob",
+          "Grep",
+          "Bash"
+        ],
         "model": "sonnet"
       },
       "haiku-worker": {
         "description": "Cheap worker for mechanical batches: JSON/data/content files, renames, asset credits, running builds and tests through the quiet wrappers and triaging their output, merging branches.",
         "prompt": "You do mechanical, well-specified work quickly. Follow the instructions literally; do not redesign anything. Run builds and tests only through the project's quiet wrapper scripts and read only their summary. End with a report of at most 150 words: PASS/FAIL, the first errors with file:line, and the files you changed.",
-        "tools": ["Read", "Edit", "Write", "Glob", "Grep", "Bash"],
+        "tools": [
+          "Read",
+          "Edit",
+          "Write",
+          "Glob",
+          "Grep",
+          "Bash"
+        ],
         "model": "haiku"
       },
       "opus-architect": {
         "description": "Read-only design and review for hard systems (networking, save formats, ECS/data layout, performance): reviews a diff or proposes a design. Use when an independent second opinion is worth the wait.",
         "prompt": "You review or design; you do not edit files. Read only the code that matters (Grep first, offset/limit). Return at most 250 words: the decision or the problems found, each with file:line and a concrete fix, most important first.",
-        "tools": ["Read", "Glob", "Grep", "Bash"],
+        "tools": [
+          "Read",
+          "Glob",
+          "Grep",
+          "Bash"
+        ],
         "model": "opus"
       }
     }
   },
-  "prompt_append": "Roles: you (the main model) plan, review and build hard systems; sonnet-dev implements; haiku-worker does JSON/content batches, builds and tests; scout reads and searches; opus-architect gives a read-only second opinion. Speed: every subagent starts cold and re-reads the code, which costs minutes, so make small or sequential changes (a few files) yourself and delegate only work that runs in parallel, bulk content, or long builds; launch independent subagents in one message so they run at the same time. Never use free/non-Claude models. Subagent reports: at most 200 words with file:line refs; anything longer goes to a file. Build and test only through the project's quiet wrapper scripts."
+  "prompt_append": "Roles: you (the main model) plan, review and build hard systems; sonnet-dev implements; haiku-worker does JSON/content batches, builds and tests; scout reads and searches; opus-architect gives a read-only second opinion. Speed: every subagent starts cold and re-reads the code, which costs minutes, so make small or sequential changes (a few files) yourself and delegate only work that runs in parallel, bulk content, or long builds; launch independent subagents in one message so they run at the same time. Non-Claude models only through opencode_task (OpenCode, free models): for well-specified, self-contained side jobs such as JSON/data/content batches or small scripts, with the full context in the prompt; review what it changed. Never for game systems, architecture or anything needing this conversation. Subagent reports: at most 200 words with file:line refs; anything longer goes to a file. Build and test only through the project's quiet wrapper scripts."
 }

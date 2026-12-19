@@ -952,12 +952,7 @@ def _commands(session: Any) -> Dict[str, Any]:
             return out or "(working tree clean)"
         return "Usage: /git [status|branch|log|diff]"
 
-    def cmd_skills(args: str) -> str:
-        q = args.strip().lower()
-        items = [sk for sk in session.skills if not q or q in sk.name.lower() or q in sk.description.lower()]
-        if not items:
-            return f"No skills match '{args.strip()}'." if q else "No skills loaded."
-        return "\n".join(f"- {sk.name}: {sk.description} ({sk.file_path})" for sk in items)
+    # (skills are listed by the built-in /skills, which also switches the optional skill library on and off)
 
     def cmd_stats(_args: str) -> str:
         t = session.totals()
@@ -1064,7 +1059,6 @@ def _commands(session: Any) -> Dict[str, Any]:
         "branch": ("Inspect, label, or rewind session branch", cmd_branch),
         # (named subagents are listed by the built-in /agents: `/agents named`)
         "git": ("Quick git status/branch/log/diff", cmd_git),
-        "skills": ("List or search active skills", cmd_skills),
         "stats": ("Show session token, cost, and turn summary", cmd_stats),
         "goal": ("Set or inspect the current session goal", cmd_goal),
         "vibe": ("Set or inspect the response tone/vibe", cmd_vibe),

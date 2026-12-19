@@ -78,6 +78,9 @@ def skill_allowed(profile: Any, name: str, description: str = "") -> bool:
 
 
 def _skill_gate(s: Any, sk: Any) -> Optional[str]:
+    from ..skill_library import is_library_skill
+    if is_library_skill(getattr(sk, "file_path", "")):   # switched on by name (/skills enable): skills_allow does not apply
+        return gate_reason(sk.frontmatter, config=_session_config(s))
     if not skill_allowed(getattr(s, "profile", None), sk.name, sk.description):
         return "not in this profile's skills_allow"
     return gate_reason(sk.frontmatter, config=_session_config(s))

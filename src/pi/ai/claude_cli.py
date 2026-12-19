@@ -56,6 +56,7 @@ subagents in "agents", and settings.json wins over them key by key, its "agents"
       "omniTools": true,                 # false: none of Omni's tools; or a list of names to offer
       "profilePrompt": true,             # false: do not add the profile's instructions to Claude Code's prompt
       "thinkingSummaries": true,         # false: no showThinkingSummaries (thinking then arrives empty)
+      "diffPreviewLines": 10,            # changed lines shown under each edit, coloured; 0 = only the +/- counts
       "subagentText": true,              # false: show only subagents' tool calls, not what they say (--forward-subagent-text)
       # token efficiency (every API call re-sends the whole conversation; 0/false = Claude Code's own default)
       "compactWindow": 200000,           # Claude Code compacts near this many tokens (min 100000; its default ~1M)
@@ -416,8 +417,7 @@ def _short_path(path: Any, cwd: str = "") -> str:
 
 
 def _nlines(v: Any) -> int:
-    t = str(v or "")
-    return t.count("\n") + 1 if t else 0
+    return len(str(v or "").splitlines())             # "a\nb\n" is two lines
 
 
 def _tool_label(block: Dict[str, Any], cwd: str = "") -> str:
@@ -439,9 +439,8 @@ def _tool_label(block: Dict[str, Any], cwd: str = "") -> str:
         elif a.get("pages"):
             rng = f" (pages {a['pages']})"
         return f"Read: {path}{rng}"
-    if name == "Edit":
-        return (f"Edit: {path} (−{_nlines(a.get('old_string'))} +{_nlines(a.get('new_string'))} lines"
-                + (", every match)" if a.get("replace_all") else ")"))
+    if name == "Edit":                                  # the exact +/- and the changed lines come with the result
+        return f"Edit: {path}" + (" (every match)" if a.get("replace_all") else "")
     if name == "MultiEdit":
         return f"Edit: {path} ({len(a.get('edits') or [])} edits)"
     if name == "Write":
@@ -507,6 +506,95 @@ def _result_stats(name: str, block: Dict[str, Any]) -> str:
     return ""
 
 
+EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
+DIFF_PREVIEW_LINES = 10         # changed lines shown under an edit (claudeCli.diffPreviewLines; 0 = counts only)
+DIFF_LINE_CHARS = 160
+
+
+def _tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def _diff_rows(result: Any, name: str, args: Dict[str, Any]) -> Optional[Tuple[int, int, List[Tuple[str, Optional[int], str]]]]:
+    """(added, removed, rows) for a finished edit; rows are (sign, line number, text) with sign "-", "+", " " (one line
+    of context around each change) or "…" (a gap between changes). From Claude Code's own patch (tool_use_result:
+    structuredPatch, or a new file's content), else worked out from the call's old and new text (no line numbers)."""
+    rows: List[Tuple[str, Optional[int], str]] = []
+    if isinstance(result, dict) and isinstance(result.get("structuredPatch"), list) and (
+            result["structuredPatch"] or result.get("type") != "create"):
+        added = removed = 0
+        for hunk in result["structuredPatch"]:
+            if not isinstance(hunk, dict):
+                continue
+            old_no, new_no = int(hunk.get("oldStart") or 1), int(hunk.get("newStart") or 1)
+            lines = [str(x) for x in hunk.get("lines") or []]
+            changed = [i for i, ln in enumerate(lines) if ln[:1] in "-+"]
+            keep = {j for i in changed for j in (i - 1, i, i + 1)}
+            last = None
+            for i, ln in enumerate(lines):
+                sign, text = (ln[:1] or " "), ln[1:]
+                if i in keep:
+                    if rows and last is not None and i != last + 1:
+                        rows.append(("…", None, ""))
+                    elif rows and last is None:                # a new hunk
+                        rows.append(("…", None, ""))
+                    rows.append((sign if sign in "-+" else " ", old_no if sign == "-" else new_no, text))
+                    last = i
+                if sign == "-":
+                    old_no, removed = old_no + 1, removed + 1
+                elif sign == "+":
+                    new_no, added = new_no + 1, added + 1
+                else:
+                    old_no, new_no = old_no + 1, new_no + 1
+        return added, removed, rows
+    if isinstance(result, dict) and result.get("type") == "create" and isinstance(result.get("content"), str):
+        lines = result["content"].splitlines()
+        return len(lines), 0, [("+", i, ln) for i, ln in enumerate(lines, 1)]
+    if name == "Write" and isinstance(args.get("content"), str):
+        lines = args["content"].splitlines()
+        return len(lines), 0, [("+", i, ln) for i, ln in enumerate(lines, 1)]
+    edits = args.get("edits") if name == "MultiEdit" and isinstance(args.get("edits"), list) else [args]
+    pairs = [(str(e.get("old_string") or ""), str(e.get("new_string") or "")) for e in edits
+             if isinstance(e, dict) and ("old_string" in e or "new_string" in e)]
+    if not pairs:
+        return None
+    import difflib
+    added = removed = 0
+    for old, new in pairs:
+        if rows:
+            rows.append(("…", None, ""))
+        for ln in difflib.ndiff(old.splitlines(), new.splitlines()):
+            if ln[:2] in ("- ", "+ "):
+                rows.append((ln[0], None, ln[2:]))
+                added, removed = added + (ln[0] == "+"), removed + (ln[0] == "-")
+    return added, removed, rows
+
+
+def _diff_lines(rows: List[Tuple[str, Optional[int], str]], limit: int, lead: str = "") -> str:
+    """The preview under an edit: `┊-   12 old text` / `┊+   12 new text`, at most `limit` changed lines."""
+    out, shown, width = [], 0, max((len(str(n)) for _, n, _ in rows if n), default=1)
+    for i, (sign, no, text) in enumerate(rows):
+        if sign in "-+":
+            if shown >= limit:
+                more = sum(1 for r in rows[i:] if r[0] in "-+")
+                out.append(f"{lead}  ┊… {more} more changed line{'s' * (more != 1)}\n")
+                break
+            shown += 1
+        elif sign == " " and shown >= limit:
+            continue
+        if sign == "…":
+            if out:
+                out.append(f"{lead}  ┊… {'':>{width}}\n")
+            continue
+        text = text.expandtabs(4).rstrip("\r")
+        if len(text) > DIFF_LINE_CHARS:
+            text = text[:DIFF_LINE_CHARS - 1] + "…"
+        out.append(f"{lead}  ┊{sign} {str(no) if no else '':>{width}} {text}\n")
+    while out and out[-1].lstrip(" ").startswith("┊… ") and not out[-1].strip().endswith(("line", "lines")):
+        out.pop()                                       # no gap marker at the end
+    return "".join(out)
+
+
 PLAN_TOOLS = {"TodoWrite", "mcp__omni__todo", "todo"}
 PLAN_MARK = {"completed": "✓", "in_progress": "▸", "pending": "☐", "cancelled": "–"}
 
@@ -522,9 +610,10 @@ class _Feed:
     (`{"type": "activity"}`: waiting for the model, thinking, which tool runs since when, the plan) for the status bar,
     so a long tool call shows as running rather than stuck."""
 
-    def __init__(self, b: Any, cwd: str = ""):
+    def __init__(self, b: Any, cwd: str = "", diff_lines: int = DIFF_PREVIEW_LINES):
         self.b = b
         self.cwd = cwd
+        self.diff_lines = diff_lines
         self.pending: Dict[str, Dict[str, Any]] = {}   # tool_use_id -> label, name, start, sub
         self.open: Optional[str] = None                 # the tool whose line waits for its result
         self.nl = True                                  # the thinking text so far ends a line
@@ -532,6 +621,18 @@ class _Feed:
         self.summary = ""
         self.plan: List[Dict[str, Any]] = []            # [{"id", "content", "status"}] from TodoWrite / Omni's todo
         self._last: Any = None
+        # for the turn's summary line and the status bar
+        self.started = time.time()
+        self.counts: Dict[str, int] = {}                # tool name -> calls (subagents' included)
+        self.files: set = set()                         # files edited or written
+        self.added = self.removed = self.failed = 0
+        self.bg: Dict[str, Dict[str, Any]] = {}         # background task id -> description, start
+        self.think_tokens = 0                           # Claude Code's estimate for the thinking now being written
+        self.retry = ""                                 # "API retry 2/10 (overloaded)" while Claude Code waits to retry
+        self.calls = self.out_tokens = 0
+        self.cost = 0.0
+        self.denied: List[str] = []
+        self.warned_limit = False
 
     def _last_is_thinking(self) -> bool:
         content = getattr(self.b, "content", None)
@@ -600,14 +701,19 @@ class _Feed:
                 self.pending[tid] = {"label": "updating the plan", "name": name, "start": time.time(), "sub": sub, "quiet": True}
             return [ev, *self.activity("tool")]
         label = _tool_label(block, self.cwd)
+        short = name[len("mcp__omni__"):] if name.startswith("mcp__omni__") else name
+        self.counts[short] = self.counts.get(short, 0) + 1
+        self.retry = ""
         ev = self.think((SUB if sub else "") + "▸ " + label, line=True)   # no newline yet: the result goes after it
         self.nl = False
         if tid:
             self.open = tid
-            self.pending[tid] = {"label": label, "name": name, "start": time.time(), "sub": sub}
+            self.pending[tid] = {"label": label, "name": name, "start": time.time(), "sub": sub,
+                                 "args": block.get("input") if name in EDIT_TOOLS and isinstance(block.get("input"), dict) else None}
         return [ev, *self.activity("tool")]
 
-    def tool_end(self, block: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def tool_end(self, block: Dict[str, Any], result: Any = None) -> List[Dict[str, Any]]:
+        """A tool finished. `result` is Claude Code's structured result for it (tool_use_result), when it sent one."""
         p = self.pending.pop(str(block.get("tool_use_id") or ""), None)
         if p is None:
             return []
@@ -616,16 +722,119 @@ class _Feed:
         out: List[Dict[str, Any]] = []
         if p.get("quiet") and not err:
             return out + self.activity("requesting" if not self.pending else None)
-        stats = "" if err else _result_stats(p["name"], block)
+        diff = None if err or p.get("args") is None else _diff_rows(result, p["name"], p["args"])
+        self.failed += err
+        if diff is not None:                            # an edit: exactly how many lines, and which
+            stats = f"+{diff[0]} −{diff[1]}" if diff[1] else f"+{diff[0]}"
+            path = (result.get("filePath") if isinstance(result, dict) else None) or p["args"].get("file_path") \
+                or p["args"].get("notebook_path") or ""
+            self.files.add(str(path))
+            self.added, self.removed = self.added + diff[0], self.removed + diff[1]
+        else:
+            stats = "" if err else _result_stats(p["name"], block)
         note = f" {_result_text(block)}" if err else (f" · {stats}" if stats else "")
         mark = "✗" if err else "✓"
+        lead = SUB if p["sub"] else ""
+        preview = _diff_lines(diff[2], self.diff_lines, lead) if diff is not None and self.diff_lines > 0 else ""
         if self.open == block.get("tool_use_id") and self._last_is_thinking():
-            out.append(self.b.thinking(f"  {mark} {_secs(dt)}{note}\n", None))
+            out.append(self.b.thinking(f"  {mark} {_secs(dt)}{note}\n{preview}", None))
             self.open, self.nl = None, True
-        elif err or dt >= SLOW_TOOL:
-            out.append(self.think(f"{SUB if p['sub'] else ''}  {mark} {p['label'][:60]} · {_secs(dt)}{note}\n", line=True))
+        elif err or dt >= SLOW_TOOL or diff is not None:
+            out.append(self.think(f"{lead}  {mark} {p['label'][:60]} · {_secs(dt)}{note}\n{preview}", line=True))
         out += self.activity("requesting" if not self.pending else None)
         return out
+
+    # -- what Claude Code reports besides the model's own stream ---------------------------------------------------
+    def system(self, ev: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Background tasks, thinking-token estimates, API retries and the end-of-turn summary."""
+        st, out = ev.get("subtype"), []
+        if st == "task_started" and ev.get("is_backgrounded"):
+            desc = str(ev.get("description") or ev.get("task_type") or "task")[:80]
+            self.bg[str(ev.get("task_id"))] = {"desc": desc, "start": time.time()}
+            out.append(self.think(f"⧗ background: {desc}\n", line=True))
+        elif st == "task_notification" and str(ev.get("task_id")) in self.bg:
+            t = self.bg.pop(str(ev.get("task_id")))
+            status = str(ev.get("status") or "completed")
+            mark = "✓" if status == "completed" else "✗"
+            out.append(self.think(f"{mark} background {'done' if status == 'completed' else status}: {t['desc']} · "
+                                  f"{_secs(time.time() - t['start'])}\n", line=True))
+        elif st == "background_tasks_changed" and isinstance(ev.get("tasks"), list):
+            live = {str(t.get("task_id")) for t in ev["tasks"] if isinstance(t, dict)}
+            for tid in [k for k in self.bg if k not in live]:
+                self.bg.pop(tid)                        # finished without a notification (killed, or the turn ended)
+        elif st == "thinking_tokens":
+            self.think_tokens = int(ev.get("estimated_tokens") or 0)
+        elif st == "api_retry":
+            n, top = ev.get("attempt"), ev.get("max_retries")
+            why = str(ev.get("error") or ev.get("error_status") or "").strip()[:60]
+            delay = ev.get("retry_delay_ms")
+            self.retry = f"API retry {n}/{top}" + (f" in {_secs(float(delay) / 1000)}" if delay else "") + (f" ({why})" if why else "")
+            out.append(self.think(f"↻ {self.retry}\n", line=True))
+        elif st == "post_turn_summary" and str(ev.get("needs_action") or "").strip():
+            out.append(self.think(f"⚑ needs you: {str(ev['needs_action']).strip()[:300]}\n", line=True))
+        return out + self.activity()
+
+    def rate_limit(self, info: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """A warning line, once a turn, when a plan window is 90% used or exhausted."""
+        status = str(info.get("status") or "")
+        kind = str(info.get("rateLimitType") or "")
+        used = info.get("utilization")
+        win = (info.get("unifiedWindows") or {}).get(kind) if isinstance(info.get("unifiedWindows"), dict) else None
+        if not isinstance(used, (int, float)) and isinstance(win, dict):
+            used = win.get("utilization")
+        high = isinstance(used, (int, float)) and used >= 0.9
+        if self.warned_limit or not status or (status == "allowed" and not high):
+            return []
+        self.warned_limit = True
+        name = {"five_hour": "5-hour", "seven_day": "7-day", "seven_day_opus": "7-day Opus",
+                "seven_day_sonnet": "7-day Sonnet"}.get(kind, kind.replace("_", " ") or "plan")
+        when = ""
+        if info.get("resetsAt"):
+            try:
+                when = " · resets " + time.strftime("%H:%M", time.localtime(float(info["resetsAt"])))
+            except (TypeError, ValueError, OSError):
+                pass
+        what = "reached" if status == "rejected" else (f"{float(used) * 100:.0f}% used" if isinstance(used, (int, float)) else "nearly used up")
+        return [self.think(f"⚠ Claude {name} limit {what}{when}\n", line=True)]
+
+    def result(self, ev: Dict[str, Any]) -> None:
+        """Add up a result's numbers (a steered answer can span two Claude Code turns)."""
+        self.calls += int(ev.get("num_turns") or 0)
+        self.cost += float(ev.get("total_cost_usd") or 0.0)
+        self.out_tokens += int((ev.get("usage") or {}).get("output_tokens") or 0)
+        for d in ev.get("permission_denials") or []:
+            if isinstance(d, dict):
+                self.denied.append(str(d.get("tool_name") or "tool"))
+        self.bg.clear()
+        self.think_tokens, self.retry = 0, ""
+
+    def summary_line(self) -> str:
+        """`12.3s · 4 model calls · 7 tools: 3 Bash, 2 Read, 2 Edit · 2 files +12 −3 · 1 failed · $0.0027`."""
+        parts = [_secs(time.time() - self.started)]
+        if self.calls:
+            parts.append(f"{self.calls} model call{'s' * (self.calls != 1)}")
+        n = sum(self.counts.values())
+        if n:
+            top = sorted(self.counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            names = ", ".join(f"{c} {k}" for k, c in top[:4]) + (f", +{len(top) - 4} more" if len(top) > 4 else "")
+            parts.append(f"{n} tool{'s' * (n != 1)}: {names}")
+        if self.files:
+            parts.append(f"{len(self.files)} file{'s' * (len(self.files) != 1)} +{self.added} −{self.removed}")
+        if self.failed:
+            parts.append(f"{self.failed} failed")
+        if self.denied:
+            names = sorted(set(self.denied))
+            parts.append(f"{len(self.denied)} denied ({', '.join(names[:3])})")
+        if self.out_tokens:
+            parts.append(f"{_tokens(self.out_tokens)} tokens out")
+        if self.cost:
+            parts.append(f"${self.cost:.4f}" if self.cost < 1 else f"${self.cost:.2f}")
+        return " · ".join(parts)
+
+    def activity_now(self) -> Dict[str, Any]:
+        """The current activity, whether or not it changed since the last event (for tests and callers that poll)."""
+        self.activity()
+        return dict(self._last or {})
 
     def activity(self, phase: Optional[str] = None, label: str = "") -> List[Dict[str, Any]]:
         """The activity event, when something in it changed."""
@@ -634,7 +843,10 @@ class _Feed:
         cur = max(self.pending.values(), key=lambda p: p["start"]) if self.pending else None
         act = {"phase": self.phase, "label": self.label, "since": self.since, "summary": self.summary,
                "tool": cur["label"] if cur else "", "toolSince": cur["start"] if cur else 0.0,
-               "tools": len(self.pending), "plan": [dict(t) for t in self.plan]}
+               "tools": len(self.pending), "plan": [dict(t) for t in self.plan],
+               "background": [t["desc"] for t in self.bg.values()], "thinkTokens": self.think_tokens,
+               "retry": self.retry, "done": sum(self.counts.values()),
+               "edits": [len(self.files), self.added, self.removed]}
         if act == self._last:
             return []
         self._last = act
@@ -971,6 +1183,17 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     from .stream import AbortedError, ProviderError, _Builder
     b = (_builder_cls or _Builder)(model)
     settings = options.get("claudeCli") if isinstance(options.get("claudeCli"), dict) else {}
+    side = bool(options.get("sideCall"))
+    if side:
+        # /btw and other quick side questions: a separate, one-off Claude Code with no tools, Omni's own system prompt
+        # in place of Claude Code's, and nothing kept or remembered - it must never act on the project or share the
+        # conversation's running program
+        settings = {**settings, "persistent": False, "tools": "", "minimal": True, "efficiencyNote": False,
+                    "profilePrompt": False, "askPermission": False, "controlTools": False}
+        options = {k: v for k, v in options.items()
+                   if k not in ("claudeApprover", "claudeTools", "claudeControl", "claudeAppendPrompt", "sessionKey", "agentDir", "addDirs")}
+        import uuid as _uuid
+        options["sessionKey"] = "side-" + _uuid.uuid4().hex
     cmd = find_claude(settings.get("path"))
     if cmd is None:
         raise ProviderError("The claude program was not found. Install Claude Code (npm i -g @anthropic-ai/claude-code), "
@@ -1049,6 +1272,12 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 f.write(profile_prompt)
             files.append(path)
             args += ["--append-system-prompt-file", path]
+        if side and str(context.get("systemPrompt") or "").strip():
+            fd, path = tempfile.mkstemp(prefix="omni-claude-side-", suffix=".md")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(str(context["systemPrompt"]))
+            files.append(path)
+            args += ["--system-prompt-file", path]
         if session_id:
             args += ["--resume", session_id]
         token = None
@@ -1122,7 +1351,11 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         streamed: set = set()                           # messages whose text/thinking already came in pieces
         current: Optional[str] = None
         last_call: Dict[str, Any] = {}                  # usage of the latest API call = the real context size
-        feed = _Feed(b, cwd)
+        try:
+            diff_lines = max(0, int(settings.get("diffPreviewLines", DIFF_PREVIEW_LINES)))
+        except (TypeError, ValueError):
+            diff_lines = DIFF_PREVIEW_LINES
+        feed = _Feed(b, cwd, diff_lines)
         yield from feed.activity("starting")
         pushed: Optional[str] = None
         while True:
@@ -1146,6 +1379,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
             sub = bool(ev.get("parent_tool_use_id"))    # from a subagent (Agent tool) rather than the main model
             if t == "rate_limit_event":                 # plan limits (5-hour / 7-day) for Omni's status bar
                 record_rate_limit(ev.get("rate_limit_info") or {}, options.get("agentDir"))
+                yield from feed.rate_limit(ev.get("rate_limit_info") or {})
                 continue
             if t == "system":
                 if ev.get("session_id"):
@@ -1164,6 +1398,8 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                     yield from feed.activity()
                 elif st == "compact_boundary":
                     yield feed.think("⟲ Claude Code compacted its context\n", line=True)
+                elif not sub:
+                    yield from feed.system(ev)
             elif t == "stream_event":
                 if sub:                                 # a subagent's pieces: its whole messages are shown instead
                     continue
@@ -1177,6 +1413,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                     cb = e.get("content_block") or {}
                     kind = cb.get("type")
                     if kind in ("thinking", "redacted_thinking"):
+                        feed.think_tokens, feed.retry = 0, ""
                         yield from feed.activity("thinking")
                     elif kind == "text":
                         yield from feed.activity("writing")
@@ -1211,9 +1448,10 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                         yield feed.think(block["thinking"])
             elif t == "user":                           # tool results: the tool finished
                 content = (ev.get("message") or {}).get("content")
-                for block in content if isinstance(content, list) else []:
-                    if isinstance(block, dict) and block.get("type") == "tool_result":
-                        yield from feed.tool_end(block)
+                results = [x for x in content if isinstance(x, dict) and x.get("type") == "tool_result"] \
+                    if isinstance(content, list) else []
+                for block in results:                   # (the structured result describes a lone tool result)
+                    yield from feed.tool_end(block, ev.get("tool_use_result") if len(results) == 1 else None)
             elif t == "result":
                 if ev.get("session_id"):
                     remember_session(agent_dir, key, str(ev["session_id"]), cwd)
@@ -1230,6 +1468,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
                 b.usage["cacheRead"] = int(last.get("cache_read_input_tokens") or 0)
                 b.usage["cacheWrite"] = int(last.get("cache_creation_input_tokens") or 0)
                 window = _context_window(ev.get("modelUsage"), str(model.get("cliModel") or model.get("id") or ""))
+                feed.result(ev)
                 if ev.get("is_error") or str(ev.get("subtype") or "").startswith("error"):
                     error = str(ev.get("result") or ev.get("subtype") or "Claude Code reported an error")
                 elif not got_text and isinstance(ev.get("result"), str) and ev["result"].strip():
@@ -1280,6 +1519,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
     message = b.message()
     if turn_usage:
         message["turnUsage"] = turn_usage
+    message["turnSummary"] = feed.summary_line()        # shown under the answer: time, calls, tools, edits, cost
     cw = efficiency_env(settings).get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
     if cw:
         window = min(window, int(cw)) if window else int(cw)     # Omni's % then means "how close to compaction"

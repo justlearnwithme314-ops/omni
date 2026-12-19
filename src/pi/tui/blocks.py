@@ -172,6 +172,29 @@ class UserBlock(Block):
 
 # -------------------------------------------------------------------------------------------- assistant
 PLAN_ITEM = re.compile(r"^[✓▸☐–] \d+\. ")
+EDIT_COUNTS = re.compile(r"· \+(\d+)(?: −(\d+))?$")
+
+
+FILE_COUNTS = re.compile(r"(\d+ files? )\+(\d+) −(\d+)")
+
+
+def _counts_mid(text: str, p: Dict[str, str]) -> str:
+    """The turn summary, dim, with its `2 files +12 −3` in green and red."""
+    dim = fg(p["dim"])
+    text = FILE_COUNTS.sub(lambda m: m.group(1) + fg(p["toolDiffAdded"]) + f"+{m.group(2)}" + " " +
+                           fg(p["toolDiffRemoved"]) + f"−{m.group(3)}" + dim, text)
+    return dim + text + RESET
+
+
+def _counts(text: str, col: str, p: Dict[str, str]) -> str:
+    """An edit's `· +3 −1` at the end of its result line: additions green, removals red."""
+    m = EDIT_COUNTS.search(text)
+    if not m:
+        return text
+    out = text[:m.start()] + "· " + fg(p["toolDiffAdded"]) + BOLD + f"+{m.group(1)}" + NOBOLD
+    if m.group(2):
+        out += " " + fg(p["toolDiffRemoved"]) + BOLD + f"−{m.group(2)}" + NOBOLD
+    return out + fg(col)
 
 
 class AssistantBlock(Block):
@@ -200,6 +223,17 @@ class AssistantBlock(Block):
         if sub:
             body = body[2:]
             lead += fg(p["dim"]) + "↳ " + RESET
+            rest = body.lstrip(" ")
+            lead, body = lead + body[:len(body) - len(rest)], rest
+        if body.startswith("┊"):                  # a line of an edit's diff: "┊- 12 old" / "┊+ 12 new" / "┊  11 context"
+            sign = body[1:2]
+            num, _, text = body[2:].lstrip(" ").partition(" ") if body[2:].lstrip(" ")[:1].isdigit() else ("", "", body[2:].lstrip(" "))
+            pad_no = body[2:][:len(body[2:]) - len(body[2:].lstrip(" "))] + num
+            col = {"-": p["toolDiffRemoved"], "+": p["toolDiffAdded"]}.get(sign, p["toolDiffContext"])
+            if sign == "…":
+                return lead + fg(p["borderMuted"]) + "┊" + RESET + fg(p["dim"]) + body[1:] + RESET
+            return (lead + fg(p["borderMuted"]) + "┊" + RESET + fg(col) + BOLD + (sign if sign in "-+" else " ") + NOBOLD +
+                    RESET + fg(p["dim"]) + pad_no + " " + RESET + fg(col) + text + RESET)
         if lead and PLAN_ITEM.match(body):        # a step of the plan: "   ▸ 2. Add the loader"
             col = {"✓": p["success"], "▸": p["accent"]}.get(body[0], p["muted"])
             return lead + fg(col) + body[:2] + RESET + fg(p["accentAlt"] if body[0] == "▸" else p["muted"]) + body[2:] + RESET
@@ -208,12 +242,19 @@ class AssistantBlock(Block):
             for mark, col in (("  ✓ ", p["success"]), ("  ✗ ", p["error"])):
                 if mark in body:
                     body, _, tail = body.partition(mark)
-                    res = fg(col) + mark + tail + RESET
+                    res = fg(col) + mark + _counts(tail, col, p) + RESET
                     break
             name, sep, rest = body[2:].partition(": ")
             return (lead + fg(p["accent"]) + "▸ " + RESET + fg(p["toolTitle"]) + BOLD + name + NOBOLD +
                     (fg(p["text"]) + sep + rest if sep else "") + RESET + res)
         if body.startswith(("✓ ", "✗ ")):
+            col = p["success"] if body[0] == "✓" else p["error"]
+            return lead + fg(col) + _counts(body, col, p) + RESET
+        if body.startswith(("↻ ", "⚑ ", "⚠ ")):        # an API retry, something for you to do, a plan limit
+            return lead + fg(p["warning"]) + body + RESET
+        if body.startswith("⧗ "):                        # a background task
+            return lead + fg(p["accentAlt"]) + "⧗ " + RESET + fg(p["muted"]) + body[2:] + RESET
+        if body.startswith(("✓ background", "✗ background")):
             return lead + fg(p["success"] if body[0] == "✓" else p["error"]) + body + RESET
         if body.startswith(("☰ ", "✉ ", "↪ ", "⟲ ")):
             return lead + fg(p["accentAlt"]) + body + RESET
@@ -290,6 +331,9 @@ class AssistantBlock(Block):
             out.append(fg(p["warning"]) + "⏹ interrupted" + RESET)
         elif sr == "length":
             out.append(fg(p["warning"]) + "⚠ response hit the output token limit" + RESET)
+        if m.get("turnSummary") and not self.streaming and len(out) > 1:   # what the turn did, in one line
+            rows = wrap_text(_counts_mid(str(m["turnSummary"]), p), cols - 2)
+            out += [fg(p["dim"]) + ("■ " if k == 0 else "  ") + line for k, line in enumerate(rows)]
         if len(out) == 1:
             return []
         return out
@@ -505,6 +549,19 @@ class NoticeBlock(Block):
         lines = wrap_text(self.text, cols - 3)
         return [""] + [fg(colour) + (icon + " " if i == 0 else "  ") + RESET + fg(p["muted"] if self.level == "info" else colour) + l + RESET
                        for i, l in enumerate(lines)]
+
+
+class RunSummaryBlock(Block):
+    """`■ 45s · 6 tools: 3 bash, 2 read · 2 files edited`: what a finished run did, in one dim line."""
+    kind = "run-summary"
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.text = text
+
+    def render(self, cols, ctx):
+        rows = wrap_text(_counts_mid(self.text, ctx.pal), cols - 2)
+        return [fg(ctx.pal["dim"]) + ("■ " if k == 0 else "  ") + line for k, line in enumerate(rows)]
 
 
 class SummaryBlock(Block):
