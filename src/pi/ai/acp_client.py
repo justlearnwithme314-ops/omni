@@ -683,6 +683,7 @@ def stream_acp(model: Dict[str, Any], context: Dict[str, Any], options: Dict[str
         except (TypeError, ValueError):
             diff_lines = DIFF_PREVIEW_LINES
         feed = _Feed(b, cwd, diff_lines)
+        feed.key = conv                                 # its edits are listed by /changes
         turn = _Turn(feed, live.session_id or "")
         approver = options.get("acpApprover")
         policy = str(settings.get("permissions") or ("ask" if callable(approver) else "allow")).lower()

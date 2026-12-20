@@ -62,6 +62,8 @@ OMNI_EXTRAS: List[Tuple[str, str, Optional[str]]] = [
     ("capabilities", "Turn modules on/off (todo, memory, subagents, hosts…) and see what each costs in context",
      "<id> [on|off]"),
     ("context", "What fills the context window: system prompt, tools, modules, conversation", None),
+    ("changes", "Files the agent (Claude Code or OpenCode) changed in this conversation, with +/- lines; /changes <n|file> shows a full diff",
+     "[n|file]"),
     ("claude-permissions", "Choose what Claude Code (the claude-cli models) may do on its own, saved to settings.json",
      "[default|acceptEdits|plan|auto|dontAsk|bypassPermissions]"),
     ("claude-minimal", "Run Claude Code (claude-cli models) without skills, slash commands, MCP, hooks, CLAUDE.md or memory",
@@ -870,6 +872,52 @@ class Commands:
                           f"memory; tools {cfg.get('tools', MINIMAL_TOOLS) or '(none)'}." if on else
                           "Claude Code minimal mode off: it loads its usual skills, MCP servers, hooks and memory again.")
                          + " Applies from the next message.", "success")
+
+    def cmd_changes(self, args: str) -> None:
+        """Every edit Claude Code or OpenCode made in this conversation: per file, how many lines, which ones (/changes <n|file>)."""
+        import os as _os
+        from .ai.claude_cli import full_diff, session_changes
+        s = self.s
+        changes = session_changes(s.sessions.session_id)
+        if not changes:
+            self.port.notify("No file changes by Claude Code or OpenCode in this conversation yet.", "info")
+            return
+
+        def rel(path: str) -> str:
+            try:
+                r = _os.path.relpath(path, s.cwd)
+                return path if r.startswith("..") else r
+            except ValueError:
+                return path
+        arg = args.strip()
+        if not arg:
+            files: Dict[str, Dict[str, Any]] = {}
+            for c in changes:
+                f = files.setdefault(c["file"], {"added": 0, "removed": 0, "edits": 0, "agents": set()})
+                f["added"] += c["added"]
+                f["removed"] += c["removed"]
+                f["edits"] += 1
+                f["agents"].add(c.get("agent", "main"))
+            lines = [f"{len(files)} file(s) changed, +{sum(f['added'] for f in files.values())} "
+                     f"−{sum(f['removed'] for f in files.values())} lines, {len(changes)} edit(s):", ""]
+            for i, (path, f) in enumerate(files.items(), 1):
+                who = "" if f["agents"] == {"main"} else "  (" + ", ".join(sorted(f["agents"])) + ")"
+                lines.append(f"{i:>3}. {rel(path)}  +{f['added']} −{f['removed']}  ({f['edits']} edit{'s' if f['edits'] != 1 else ''}){who}")
+            lines += ["", "/changes <number or file> shows every changed line of that file."]
+            self.port.show("changes", lines)
+            return
+        paths = list(dict.fromkeys(c["file"] for c in changes))
+        target = paths[int(arg) - 1] if arg.isdigit() and 0 < int(arg) <= len(paths) else \
+            next((p for p in paths if rel(p) == arg or p == arg or p.replace("\\", "/").endswith(arg.replace("\\", "/"))), None)
+        if target is None:
+            self.port.notify(f"No change to '{arg}' in this conversation. /changes lists them.", "error")
+            return
+        lines: List[str] = []
+        for c in [c for c in changes if c["file"] == target]:
+            lines.append(f"── {c['tool']} by the {c.get('agent', 'main')} agent at "
+                         f"{time.strftime('%H:%M:%S', time.localtime(c.get('at', 0)))}: +{c['added']} −{c['removed']}")
+            lines += full_diff(c) + [""]
+        self.port.show(f"changes: {rel(target)}", lines)
 
     def cmd_claude_permissions(self, args: str) -> None:
         from .ai.claude_cli import PERMISSION_HELP, PERMISSION_MODES

@@ -13,6 +13,7 @@ from .text import BOLD, DIM, ITALIC, RESET, fg, bg, pad, truncate, wrap
 
 REFRESH = 1.5
 RESULT_MAX = 500
+DIFF_FOLDED = 12
 
 
 def load_watch() -> Any:
@@ -119,6 +120,17 @@ def body_lines(items: List[Tuple[str, str]], p: Dict[str, str], inner: int, expa
            "ptext": (fg(p["text"]), "SAY  "), "tool": (fg(p["warning"]), "TOOL "), "result": (fg(p["dim"]), "  -> "),
            "err": (fg(p["error"]), " ERR "), "end": (fg(p["accent"]) + BOLD, "END  ")}
     for kind, text in items:
+        if kind == "diff":                                # an edit: its file and +/- line counts, then the changed lines
+            head, _, body = text.partition("\n")
+            out.append(fg(p["dim"]) + "DIFF " + RESET + " " + fg(p["accent"]) + head + RESET)
+            rows = body.split("\n") if body else []
+            shown = rows if expand else rows[:DIFF_FOLDED]
+            for row in shown:
+                col = p["success"] if row.startswith("+") else p["error"] if row.startswith("-") else p["dim"]
+                out.append("      " + fg(col) + truncate(row.expandtabs(4), max(10, inner - 7)) + RESET)
+            if len(rows) > len(shown):
+                out.append("      " + fg(p["dim"]) + f"... {len(rows) - len(shown)} more changed lines (press e to expand)" + RESET)
+            continue
         sc, lab = sty.get(kind, (fg(p["text"]), "     "))
         if kind in ("result", "err") and not expand and len(text) > RESULT_MAX:
             text = text[:RESULT_MAX] + f" ... (+{len(text) - RESULT_MAX} chars, press e to expand)"

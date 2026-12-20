@@ -72,6 +72,33 @@ def targ(inp):
     return json.dumps(inp, ensure_ascii=False)
 
 
+def edit_diff(res):
+    """A Claude Code Edit/Write result (`toolUseResult`) as 'file  +a -r' and its numbered changed lines, or None."""
+    if not isinstance(res, dict):
+        return None
+    path = res.get("filePath") or ""
+    rows = []
+    if isinstance(res.get("structuredPatch"), list) and res["structuredPatch"]:
+        for h in res["structuredPatch"]:
+            old, new = int(h.get("oldStart") or 1), int(h.get("newStart") or 1)
+            for ln in h.get("lines") or []:
+                ln = str(ln)
+                if ln.startswith("+"):
+                    rows.append(("+", new, ln[1:])); new += 1
+                elif ln.startswith("-"):
+                    rows.append(("-", old, ln[1:])); old += 1
+                else:
+                    rows.append((" ", new, ln[1:])); old += 1; new += 1
+    elif res.get("type") == "create" and isinstance(res.get("content"), str):
+        rows = [("+", i, ln) for i, ln in enumerate(res["content"].split("\n"), 1)]
+    if not rows or not path:
+        return None
+    added = sum(1 for r in rows if r[0] == "+")
+    removed = sum(1 for r in rows if r[0] == "-")
+    body = "\n".join(f"{sign}{num:>5} {text}" for sign, num, text in rows)
+    return f"{path}  +{added} -{removed}\n{body}"
+
+
 # ------------------------------------------------------------------ Omni logs
 def omni_info(p, now):
     evs = read_jsonl(p)
@@ -160,6 +187,10 @@ def fmt_claude(e, w=300):
         elif t == "tool_use":
             out.append(("tool", f"{b.get('name')} {one(targ(b.get('input')), 400 if w > 500 else w)}"))
         elif t == "tool_result":
+            if w > 500:
+                d = edit_diff(e.get("toolUseResult"))
+                if d:
+                    out.append(("diff", d))
             r = b.get("content")
             if isinstance(r, list):
                 r = " ".join(x.get("text", "") for x in r if isinstance(x, dict))
