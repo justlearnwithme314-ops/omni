@@ -1254,6 +1254,11 @@ class AgentSession:
         text = (o.append_system_prompt or "").strip()
         if text and self.claude_bridged_tools():
             text += "\n\nOmni's tools named here are available to you as mcp__omni__<name> (for example mcp__omni__todo)."
+        if any(t.name == "todo" for t in self.claude_bridged_tools()):
+            text = (text + "\n\n" if text else "") + (
+                "For any task with more than two steps, first write your plan with mcp__omni__todo and keep it current: "
+                "mark the step you start as in_progress and each finished step as completed. The user follows your "
+                "work through that plan.")
         skills = self.skills_for_claude()
         if skills:
             text = (text + "\n\n" if text else "") + res.format_skills_for_prompt(skills, "read").strip().replace(
@@ -1301,6 +1306,15 @@ class AgentSession:
             if wanted is not None and t.name not in wanted:
                 continue
             out.append(t)
+        # Claude Code in print mode has no planning tool of its own (no TodoWrite): give it Omni's todo, which Omni
+        # shows as a live plan, unless the profile already has it or claudeCli.planTool is false
+        if self.claude_cli_settings().get("planTool", True) is not False and not any(t.name == "todo" for t in out) \
+                and (wanted is None or "todo" in wanted):
+            plan = self.__dict__.get("_claude_plan_tool")
+            if plan is None:
+                from .caps import todo as _todo
+                plan = self.__dict__["_claude_plan_tool"] = _todo._tools(self)["todo"]
+            out.append(plan)
         return out
 
     def _builtin_antigravity(self, model: Dict[str, Any]) -> Optional[Dict[str, Any]]:

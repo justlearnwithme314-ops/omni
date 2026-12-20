@@ -603,6 +603,30 @@ SUB_TEXT_CHARS = 600            # a subagent's text/thinking shown per block (it
 SLOW_TOOL = 2.0                 # a finished tool whose line was already closed gets its own line from this many seconds
 
 
+# every edit Claude Code made, per Omni conversation (for /changes): file, +/- counts, the full diff rows, who made it
+CHANGES: Dict[str, List[Dict[str, Any]]] = {}
+MAX_CHANGES = 500
+
+
+def record_change(key: Optional[str], change: Dict[str, Any]) -> None:
+    if not key:
+        return
+    with _LOCK:
+        lst = CHANGES.setdefault(key, [])
+        lst.append(change)
+        del lst[:-MAX_CHANGES]
+
+
+def session_changes(key: Optional[str]) -> List[Dict[str, Any]]:
+    with _LOCK:
+        return list(CHANGES.get(key or "", []))
+
+
+def full_diff(change: Dict[str, Any]) -> List[str]:
+    """All of an edit's changed lines, numbered (the transcript shows only the first few)."""
+    return _diff_lines(change.get("rows") or [], 100000).rstrip("\n").split("\n")
+
+
 class _Feed:
     """Turns Claude Code's stream into what Omni shows: the thinking, one line per tool call saying exactly what it does
     and then how long it took and what came back or why it failed (on the same line when nothing came in between),
@@ -612,6 +636,7 @@ class _Feed:
 
     def __init__(self, b: Any, cwd: str = "", diff_lines: int = DIFF_PREVIEW_LINES):
         self.b = b
+        self.key: Optional[str] = None                  # the Omni conversation, for /changes
         self.cwd = cwd
         self.diff_lines = diff_lines
         self.pending: Dict[str, Dict[str, Any]] = {}   # tool_use_id -> label, name, start, sub
@@ -730,6 +755,8 @@ class _Feed:
                 or p["args"].get("notebook_path") or ""
             self.files.add(str(path))
             self.added, self.removed = self.added + diff[0], self.removed + diff[1]
+            record_change(self.key, {"file": str(path), "tool": p["name"], "added": diff[0], "removed": diff[1],
+                                     "rows": diff[2], "agent": "subagent" if p["sub"] else "main", "at": time.time()})
         else:
             stats = "" if err else _result_stats(p["name"], block)
         note = f" {_result_text(block)}" if err else (f" · {stats}" if stats else "")
@@ -1356,6 +1383,7 @@ def stream_claude_cli(model, context, options, _builder_cls=None, _popen=subproc
         except (TypeError, ValueError):
             diff_lines = DIFF_PREVIEW_LINES
         feed = _Feed(b, cwd, diff_lines)
+        feed.key = key
         yield from feed.activity("starting")
         pushed: Optional[str] = None
         while True:
